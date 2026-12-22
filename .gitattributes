@@ -1,0 +1,5 @@
+# Earthling is close enough to Elm for GitHub's highlighting
+*.earth linguist-language=Elm
+
+# built from web/
+node/page/** linguist-generated
