@@ -1,0 +1,159 @@
+# Earthling core, version 1
+
+The core is the frozen part of Earthling. This page fills in the core section of
+the main spec exactly enough to write a second evaluator. Points marked **(new)**
+settle something the main spec leaves open.
+
+## Values
+
+| Kind | Holds |
+| --- | --- |
+| Number | A whole number of any size |
+| Bytes | A run of bytes |
+| Tagged | A tag from 0 to 2^32-1 and zero or more fields |
+| Function | A group of bodies, which one this is, captured values, arguments so far |
+| Box | The SHA-256 hash of a stored value |
+
+Fixed tags: `False` 0, `True` 1. `LT` 0, `EQ` 1, `GT` 2. `Just` 0, `Nothing` 1.
+`Ok` 0, `Err` 1. Unit is tag 0 with no fields.
+
+## Expressions
+
+| # | Form | Parts |
+| --- | --- | --- |
+| 0 | lit | a Number, Bytes or Box value |
+| 1 | var | index; 0 is the most recently bound |
+| 2 | let | value, body; the body has one more variable |
+| 3 | letrec | captures, members, body; the body has one more variable per member |
+| 4 | fn | captures, one member |
+| 5 | call | function, one or more arguments |
+| 6 | tag | tag, fields |
+| 7 | match | subject, cases, optional fallback |
+| 8 | op | operation number, arguments |
+
+A Box is allowed in `lit` so code can refer to a stored function **(new)**.
+
+A *member* is an argument count (at least 1) and a body. Captures are variable
+indexes read where the function is made. Inside a body the variables are, oldest
+first: the captures, every member of the group, then the arguments. A `fn` is a
+group of one, so it can call itself. **(new)** Functions therefore never contain
+themselves, and every value has a finite encoding.
+
+A tag case gives a tag and a field count, and fits only if both agree. It binds
+the fields in order, the last being index 0. A number case fits an equal Number.
+The first case that fits is used, then the fallback. A match on any value other
+than a Tagged or a Number halts.
+
+## Calls
+
+The function is worked out first, then the arguments left to right. With too few
+arguments the result is a function holding them. With too many, the result of the
+call is applied to the rest **(new)**. A call in tail position keeps no frame.
+
+## Cost
+
+- Starting any expression: 1.
+- Each new value: 1. New values are the result of `tag` and `fn`, each member of a
+  `letrec`, and the function made by a call with too few arguments.
+- Each operation: 1, then its arguments are checked, then 1 per 64 bytes handled,
+  rounded up. All of it is charged before the work is done.
+
+Bytes handled **(new)**. The size of a Number is its shortest big-endian length.
+
+| Operation | Bytes handled |
+| --- | --- |
+| multiply, divide, remainder | a + b + a*b/8, rounded down |
+| shift | size of the number, plus n/8 rounded down when shifting left by n |
+| slice | length of the result |
+| length, read | 0 |
+| equal | 64 for each pair of values visited, plus the smaller size of each pair of Numbers or Bytes |
+| put, get | length of the saved form |
+| attempt | 0 |
+| all others | total size of the Number and Bytes arguments |
+
+`equal` visits pairs depth first, left to right, and stops at the first
+difference. For each pair it checks the kinds, then charges for that pair, rounded
+up.
+
+## Halting
+
+| Reason | When |
+| --- | --- |
+| 0 | the budget is passed |
+| 1 | no case fits |
+| 2 | wrong kind of value |
+| 3 | right kind, impossible value, such as dividing by zero |
+
+`attempt budget f` calls `f` with unit and gives `Ok result` or `Err reason`, the
+reason being a Number. Work inside also counts against every budget outside it.
+When a charge does not fit, the budget with the least left fails, the innermost if
+several are equal, however large the charge. Running out costs exactly the budget
+that failed. Other halts are caught by the nearest
+`attempt` and cost what was spent. A negative budget counts as 0. **(new)**
+
+A box missing from the store is not a halt. It is a fault in the machine, no
+`attempt` catches it, and the step must not be recorded as failed. **(new)**
+
+## Operations
+
+| # | Name | Arguments | Result |
+| --- | --- | --- | --- |
+| 0 | add | a b | |
+| 1 | sub | a b | |
+| 2 | mul | a b | |
+| 3 | div | a b | rounds down; halts on zero |
+| 4 | rem | a b | a - b * div a b |
+| 5 | cmp | a b | LT, EQ, GT |
+| 6 | shift | a n | left for positive n, right rounding down for negative |
+| 7 | and | a b | as endless two's complement |
+| 8 | or | a b | |
+| 9 | xor | a b | |
+| 10 | length | bytes | |
+| 11 | slice | bytes start end | halts outside 0 <= start <= end <= length |
+| 12 | join | a b | |
+| 13 | read | bytes index | Number 0 to 255; halts out of range |
+| 14 | bytescmp | a b | LT, EQ, GT |
+| 15 | tonumber | bytes | unsigned big-endian |
+| 16 | tobytes | number | shortest big-endian; halts if negative |
+| 17 | equal | a b | Bool; halts on a Function or on two different kinds |
+| 18 | sha256 | bytes | |
+| 19 | signpublic | secret | Ed25519; the secret is a 32-byte seed |
+| 20 | sign | secret message | |
+| 21 | verify | public message signature | Bool; False for wrong lengths |
+| 22 | shared | secret public | X25519, Maybe; Nothing if the result is all zero |
+| 23 | seal | key nonce extra plain | ChaCha20-Poly1305, 12-byte nonce |
+| 24 | open | key nonce extra sealed | Maybe |
+| 25 | put | value | Box |
+| 26 | get | box | |
+| 27 | attempt | budget function | Result |
+
+Secrets, X25519 public values, keys and nonces of the wrong length halt with
+reason 3. The X25519 public value of a secret is `shared` with the base point, 9.
+
+## Saved form
+
+Counts, lengths, tags and indexes are unsigned LEB128, shortest form only, below
+2^32. Any other encoding, and any trailing byte, is rejected.
+
+| Kind | Encoding |
+| --- | --- |
+| Number | `0`, sign (0, or 1 if negative), length, shortest big-endian bytes |
+| Bytes | `1`, length, bytes |
+| Tagged | `2`, tag, field count, fields |
+| Function | `3`, member count, members, index, capture count, applied count, captures, applied |
+| Box | `4`, 32-byte hash |
+
+The Function row extends the main spec, which allows for only one body **(new)**.
+
+Expressions **(new)** are the form number then the parts in the order above. Each
+list is a count then its items. A member is its argument count then its body. A
+case is `0`, tag, field count, body, or `1`, Number value, body. The fallback is
+`0`, or `1` then a body. Decoding checks that every variable is in scope, every
+operation exists with the right argument count, every group index is valid, that
+applied arguments are fewer than the argument count, and that expressions nest at
+most 10,000 deep.
+
+## Memory
+
+The budget is the only limit on memory. A program can hold roughly 100 bytes per
+unit, so the budget should be set with the machine's memory in mind.

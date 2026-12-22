@@ -1,0 +1,331 @@
+package core
+
+import (
+	"crypto/ecdh"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"math/big"
+	"strings"
+
+	"golang.org/x/crypto/chacha20poly1305"
+)
+
+// OpCode is an operation's number in the saved form. Never renumber these.
+type OpCode uint32
+
+type operation struct {
+	name string
+	args int
+	run  func(*run, []Value) (Value, error)
+}
+
+const opAttempt OpCode = 27
+
+var ops [28]operation
+
+// OpNamed finds an operation by the name used in docs/core.md.
+func OpNamed(name string) (OpCode, bool) {
+	for i, op := range ops {
+		if op.name == name {
+			return OpCode(i), true
+		}
+	}
+	return 0, false
+}
+
+func init() {
+	ops = [28]operation{
+		{"add", 2, numbers(linear, func(a, b *big.Int) (Value, error) { return Number{new(big.Int).Add(a, b)}, nil })},
+		{"sub", 2, numbers(linear, func(a, b *big.Int) (Value, error) { return Number{new(big.Int).Sub(a, b)}, nil })},
+		{"mul", 2, numbers(product, func(a, b *big.Int) (Value, error) { return Number{new(big.Int).Mul(a, b)}, nil })},
+		{"div", 2, numbers(product, func(a, b *big.Int) (Value, error) {
+			q, _, err := divide(a, b)
+			return Number{q}, err
+		})},
+		{"rem", 2, numbers(product, func(a, b *big.Int) (Value, error) {
+			_, m, err := divide(a, b)
+			return Number{m}, err
+		})},
+		{"cmp", 2, numbers(linear, func(a, b *big.Int) (Value, error) { return order(a.Cmp(b)), nil })},
+		{"shift", 2, shift},
+		{"and", 2, numbers(linear, func(a, b *big.Int) (Value, error) { return Number{new(big.Int).And(a, b)}, nil })},
+		{"or", 2, numbers(linear, func(a, b *big.Int) (Value, error) { return Number{new(big.Int).Or(a, b)}, nil })},
+		{"xor", 2, numbers(linear, func(a, b *big.Int) (Value, error) { return Number{new(big.Int).Xor(a, b)}, nil })},
+
+		{"length", 1, length},
+		{"slice", 3, slice},
+		{"join", 2, bytesOp(func(b []Bytes) (Value, error) { return b[0] + b[1], nil })},
+		{"read", 2, read},
+		{"bytescmp", 2, bytesOp(func(b []Bytes) (Value, error) {
+			return order(strings.Compare(string(b[0]), string(b[1]))), nil
+		})},
+		{"tonumber", 1, bytesOp(func(b []Bytes) (Value, error) {
+			return Number{new(big.Int).SetBytes([]byte(b[0]))}, nil
+		})},
+		{"tobytes", 1, toBytes},
+
+		{"equal", 2, func(r *run, a []Value) (Value, error) { return r.equal(a[0], a[1]) }},
+
+		{"sha256", 1, bytesOp(func(b []Bytes) (Value, error) {
+			h := sha256.Sum256([]byte(b[0]))
+			return Bytes(h[:]), nil
+		})},
+		{"signpublic", 1, bytesOp(func(b []Bytes) (Value, error) {
+			if len(b[0]) != ed25519.SeedSize {
+				return nil, &Halt{BadValue}
+			}
+			key := ed25519.NewKeyFromSeed([]byte(b[0]))
+			return Bytes(key.Public().(ed25519.PublicKey)), nil
+		})},
+		{"sign", 2, bytesOp(func(b []Bytes) (Value, error) {
+			if len(b[0]) != ed25519.SeedSize {
+				return nil, &Halt{BadValue}
+			}
+			return Bytes(ed25519.Sign(ed25519.NewKeyFromSeed([]byte(b[0])), []byte(b[1]))), nil
+		})},
+		{"verify", 3, bytesOp(func(b []Bytes) (Value, error) {
+			// Go panics on a key of the wrong length.
+			return Bool(len(b[0]) == ed25519.PublicKeySize &&
+				ed25519.Verify([]byte(b[0]), []byte(b[1]), []byte(b[2]))), nil
+		})},
+		{"shared", 2, bytesOp(shared)},
+		{"seal", 4, bytesOp(func(b []Bytes) (Value, error) {
+			if len(b[0]) != chacha20poly1305.KeySize || len(b[1]) != chacha20poly1305.NonceSize {
+				return nil, &Halt{BadValue}
+			}
+			aead, err := chacha20poly1305.New([]byte(b[0]))
+			if err != nil {
+				return nil, err
+			}
+			return Bytes(aead.Seal(nil, []byte(b[1]), []byte(b[3]), []byte(b[2]))), nil
+		})},
+		{"open", 4, bytesOp(func(b []Bytes) (Value, error) {
+			if len(b[0]) != chacha20poly1305.KeySize || len(b[1]) != chacha20poly1305.NonceSize {
+				return nil, &Halt{BadValue}
+			}
+			aead, err := chacha20poly1305.New([]byte(b[0]))
+			if err != nil {
+				return nil, err
+			}
+			plain, err := aead.Open(nil, []byte(b[1]), []byte(b[3]), []byte(b[2]))
+			if err != nil {
+				return nothing(), nil
+			}
+			return just(Bytes(plain)), nil
+		})},
+
+		{"put", 1, func(r *run, a []Value) (Value, error) { return r.put(a[0]) }},
+		{"get", 1, func(r *run, a []Value) (Value, error) {
+			b, ok := a[0].(Box)
+			if !ok {
+				return nil, &Halt{WrongKind}
+			}
+			return r.get(b)
+		}},
+		opAttempt: {"attempt", 2, nil}, // handled by the evaluator, as it runs code
+	}
+}
+
+func just(v Value) Value { return Tag(0, v) }
+func nothing() Value     { return Tag(1) }
+
+func order(c int) Value { return Tag(uint32(c + 1)) }
+
+func linear(a, b int64) int64 { return a + b }
+
+// product grows with the work long multiplication does.
+func product(a, b int64) int64 { return a + b + a*b/8 }
+
+func numbers(handled func(a, b int64) int64, f func(a, b *big.Int) (Value, error)) func(*run, []Value) (Value, error) {
+	return func(r *run, args []Value) (Value, error) {
+		a, ok1 := args[0].(Number)
+		b, ok2 := args[1].(Number)
+		if !ok1 || !ok2 {
+			return nil, &Halt{WrongKind}
+		}
+		if err := r.spendBytes(handled(int64(numberSize(a)), int64(numberSize(b)))); err != nil {
+			return nil, err
+		}
+		return f(a.Int, b.Int)
+	}
+}
+
+func bytesOp(f func([]Bytes) (Value, error)) func(*run, []Value) (Value, error) {
+	return func(r *run, args []Value) (Value, error) {
+		bs := make([]Bytes, len(args))
+		total := int64(0)
+		for i, a := range args {
+			b, ok := a.(Bytes)
+			if !ok {
+				return nil, &Halt{WrongKind}
+			}
+			bs[i] = b
+			total += int64(len(b))
+		}
+		if err := r.spendBytes(total); err != nil {
+			return nil, err
+		}
+		return f(bs)
+	}
+}
+
+// divide rounds down, so the remainder takes the sign of b.
+func divide(a, b *big.Int) (*big.Int, *big.Int, error) {
+	if b.Sign() == 0 {
+		return nil, nil, &Halt{BadValue}
+	}
+	q, m := new(big.Int).QuoRem(a, b, new(big.Int))
+	if m.Sign() != 0 && m.Sign() != b.Sign() {
+		q.Sub(q, big.NewInt(1))
+		m.Add(m, b)
+	}
+	return q, m, nil
+}
+
+func shift(r *run, args []Value) (Value, error) {
+	a, ok1 := args[0].(Number)
+	n, ok2 := args[1].(Number)
+	if !ok1 || !ok2 {
+		return nil, &Halt{WrongKind}
+	}
+	size := int64(numberSize(a))
+	if n.Int.Sign() <= 0 {
+		if err := r.spendBytes(size); err != nil {
+			return nil, err
+		}
+		// Shifting by the whole length already leaves only 0 or -1.
+		by := uint(a.Int.BitLen())
+		if m := new(big.Int).Neg(n.Int); m.IsUint64() && m.Uint64() < uint64(by) {
+			by = uint(m.Uint64())
+		}
+		return Number{new(big.Int).Rsh(a.Int, by)}, nil
+	}
+	if !n.Int.IsInt64() {
+		return nil, &Halt{OutOfBudget}
+	}
+	by := n.Int.Int64()
+	if err := r.spendBytes(size + by/8); err != nil {
+		return nil, err
+	}
+	if a.Int.Sign() == 0 {
+		return a, nil
+	}
+	return Number{new(big.Int).Lsh(a.Int, uint(by))}, nil
+}
+
+func length(_ *run, args []Value) (Value, error) {
+	b, ok := args[0].(Bytes)
+	if !ok {
+		return nil, &Halt{WrongKind}
+	}
+	return Int(int64(len(b))), nil
+}
+
+func slice(r *run, args []Value) (Value, error) {
+	b, ok1 := args[0].(Bytes)
+	start, ok2 := args[1].(Number)
+	end, ok3 := args[2].(Number)
+	if !ok1 || !ok2 || !ok3 {
+		return nil, &Halt{WrongKind}
+	}
+	if start.Int.Sign() < 0 || start.Int.Cmp(end.Int) > 0 || end.Int.Cmp(big.NewInt(int64(len(b)))) > 0 {
+		return nil, &Halt{BadValue}
+	}
+	from, to := start.Int.Int64(), end.Int.Int64()
+	if err := r.spendBytes(to - from); err != nil {
+		return nil, err
+	}
+	// Copy, so a small slice does not keep a large value in memory.
+	return Bytes(strings.Clone(string(b[from:to]))), nil
+}
+
+func read(_ *run, args []Value) (Value, error) {
+	b, ok1 := args[0].(Bytes)
+	i, ok2 := args[1].(Number)
+	if !ok1 || !ok2 {
+		return nil, &Halt{WrongKind}
+	}
+	if i.Int.Sign() < 0 || i.Int.Cmp(big.NewInt(int64(len(b)))) >= 0 {
+		return nil, &Halt{BadValue}
+	}
+	return Int(int64(b[i.Int.Int64()])), nil
+}
+
+func toBytes(r *run, args []Value) (Value, error) {
+	n, ok := args[0].(Number)
+	if !ok {
+		return nil, &Halt{WrongKind}
+	}
+	if err := r.spendBytes(int64(numberSize(n))); err != nil {
+		return nil, err
+	}
+	if n.Int.Sign() < 0 {
+		return nil, &Halt{BadValue}
+	}
+	return Bytes(n.Int.Bytes()), nil
+}
+
+func shared(b []Bytes) (Value, error) {
+	secret, err1 := ecdh.X25519().NewPrivateKey([]byte(b[0]))
+	public, err2 := ecdh.X25519().NewPublicKey([]byte(b[1]))
+	if err1 != nil || err2 != nil {
+		return nil, &Halt{BadValue}
+	}
+	out, err := secret.ECDH(public)
+	if err != nil { // only when the result is all zero
+		return nothing(), nil
+	}
+	return just(Bytes(out)), nil
+}
+
+// equal compares two values, charging for each pair as it is visited.
+func (r *run) equal(a, b Value) (Value, error) {
+	todo := [][2]Value{{a, b}}
+	for len(todo) > 0 {
+		pair := todo[len(todo)-1]
+		todo = todo[:len(todo)-1]
+		same, handled := false, 0
+		switch a := pair[0].(type) {
+		case Number:
+			b, ok := pair[1].(Number)
+			if !ok {
+				return nil, &Halt{WrongKind}
+			}
+			handled = min(numberSize(a), numberSize(b))
+			same = a.Int.Cmp(b.Int) == 0
+		case Bytes:
+			b, ok := pair[1].(Bytes)
+			if !ok {
+				return nil, &Halt{WrongKind}
+			}
+			handled = min(len(a), len(b))
+			same = a == b
+		case *Tagged:
+			b, ok := pair[1].(*Tagged)
+			if !ok {
+				return nil, &Halt{WrongKind}
+			}
+			same = a.Tag == b.Tag && len(a.Fields) == len(b.Fields)
+			if same {
+				for i := len(a.Fields) - 1; i >= 0; i-- {
+					todo = append(todo, [2]Value{a.Fields[i], b.Fields[i]})
+				}
+			}
+		case Box:
+			b, ok := pair[1].(Box)
+			if !ok {
+				return nil, &Halt{WrongKind}
+			}
+			same = a == b
+		default:
+			return nil, &Halt{WrongKind}
+		}
+		if err := r.spendBytes(64 + int64(handled)); err != nil {
+			return nil, err
+		}
+		if !same {
+			return Bool(false), nil
+		}
+	}
+	return Bool(true), nil
+}
