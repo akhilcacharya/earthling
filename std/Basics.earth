@@ -1,0 +1,89 @@
+module Basics exposing (..)
+
+{-| Everyday functions, in view everywhere without an import. -}
+
+
+not : Bool -> Bool
+not x =
+    if x then
+        False
+
+    else
+        True
+
+
+xor : Bool -> Bool -> Bool
+xor a b =
+    a /= b
+
+
+identity : a -> a
+identity x =
+    x
+
+
+always : a -> b -> a
+always x _ =
+    x
+
+
+compare : comparable -> comparable -> Order
+compare a b =
+    Core.cmp a b
+
+
+min : comparable -> comparable -> comparable
+min a b =
+    if b < a then
+        b
+
+    else
+        a
+
+
+max : comparable -> comparable -> comparable
+max a b =
+    if b > a then
+        b
+
+    else
+        a
+
+
+clamp : Int -> Int -> Int -> Int
+clamp low high n =
+    max low (min high n)
+
+
+abs : Int -> Int
+abs n =
+    if n < 0 then
+        -n
+
+    else
+        n
+
+
+negate : Int -> Int
+negate n =
+    -n
+
+
+{-| The remainder with the sign of the first argument. By zero it is zero. -}
+modBy : Int -> Int -> Int
+modBy by n =
+    if by == 0 then
+        0
+
+    else
+        Core.rem n by
+
+
+{-| The remainder left by `//`, with the sign of the number divided. -}
+remainderBy : Int -> Int -> Int
+remainderBy by n =
+    if by == 0 then
+        0
+
+    else
+        n - n // by * by

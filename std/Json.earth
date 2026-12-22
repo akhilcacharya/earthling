@@ -1,0 +1,94 @@
+module Json exposing (encode)
+
+{-| Values as JSON text. -}
+
+
+{-| True, False and Nothing become true, false and null, Just x becomes x, and
+bytes become hexadecimal.
+-}
+encode : Value -> String
+encode value =
+    let
+        between left list right =
+            left :: (List.concat (List.intersperse [ "," ] list) ++ [ right ])
+
+        go one =
+            case one of
+                VInt n ->
+                    [ String.fromInt n ]
+
+                VBytes bytes ->
+                    [ quote (Bytes.toHex bytes) ]
+
+                VText text ->
+                    [ quote text ]
+
+                VList values ->
+                    between "[" (List.map go values) "]"
+
+                VRecord fields ->
+                    between "{" (List.map (\( name, v ) -> quote name :: ":" :: go v) fields) "}"
+
+                VVariant "True" [] ->
+                    [ "true" ]
+
+                VVariant "False" [] ->
+                    [ "false" ]
+
+                VVariant "Nothing" [] ->
+                    [ "null" ]
+
+                VVariant "Just" [ v ] ->
+                    go v
+
+                VVariant name values ->
+                    between "[" ([ quote name ] :: List.map go values) "]"
+    in
+    String.concat (go value)
+
+
+quote : String -> String
+quote text =
+    let
+        bytes =
+            String.toBytes text
+
+        size =
+            Bytes.length bytes
+
+        special byte =
+            byte < 32 || byte == 34 || byte == 92
+
+        -- Copy the longest stretches that need no change.
+        go from i =
+            if i >= size then
+                [ Bytes.slice from i bytes ]
+
+            else
+                let
+                    byte =
+                        Core.read bytes i
+                in
+                if special byte then
+                    Bytes.slice from i bytes :: String.toBytes (escape byte) :: go (i + 1) (i + 1)
+
+                else
+                    go from (i + 1)
+    in
+    "\"" ++ Core.cast (Bytes.concat (go 0 0)) ++ "\""
+
+
+escape : Int -> String
+escape byte =
+    case byte of
+        34 ->
+            "\\\""
+
+        92 ->
+            "\\\\"
+
+        10 ->
+            "\\n"
+
+        _ ->
+            "\\u00" ++ Bytes.toHex (Bytes.fromInt 1 byte)

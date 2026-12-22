@@ -1,0 +1,32 @@
+module Char exposing (fromCode, isAlpha, isDigit, isSpace, toCode)
+
+{-| Single characters. -}
+
+
+toCode : Char -> Int
+toCode char =
+    Core.cast char
+
+
+fromCode : Int -> Char
+fromCode code =
+    if code < 0 || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF) then
+        '\u{FFFD}'
+
+    else
+        Core.cast code
+
+
+isDigit : Char -> Bool
+isDigit char =
+    char >= '0' && char <= '9'
+
+
+isAlpha : Char -> Bool
+isAlpha char =
+    (char >= 'a' && char <= 'z') || (char >= 'A' && char <= 'Z')
+
+
+isSpace : Char -> Bool
+isSpace char =
+    char == ' ' || char == '\n' || char == '\t' || char == '\r'

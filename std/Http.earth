@@ -1,0 +1,48 @@
+module Http exposing (FetchError(..), Request, Response, get, html, json, notFound, text)
+
+{-| Web requests and responses. -}
+
+
+type alias Request =
+    { method : String
+    , url : String
+    , headers : List ( String, String )
+    , body : Bytes
+    }
+
+
+type alias Response =
+    { status : Int
+    , headers : List ( String, String )
+    , text : String
+    }
+
+
+type FetchError
+    = BadUrl
+    | NoAnswer String
+
+
+get : String -> Request
+get url =
+    { method = "GET", url = url, headers = [], body = Bytes.empty }
+
+
+text : Int -> String -> Response
+text status body =
+    { status = status, headers = [ ( "Content-Type", "text/plain; charset=utf-8" ) ], text = body }
+
+
+html : String -> Response
+html body =
+    { status = 200, headers = [ ( "Content-Type", "text/html; charset=utf-8" ) ], text = body }
+
+
+json : Value -> Response
+json value =
+    { status = 200, headers = [ ( "Content-Type", "application/json" ) ], text = Json.encode value }
+
+
+notFound : Response
+notFound =
+    text 404 "There is nothing here."

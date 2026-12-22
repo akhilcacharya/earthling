@@ -1,0 +1,47 @@
+module Set exposing (Set, empty, fromList, insert, isEmpty, member, remove, size, toList)
+
+{-| Collections with no repeats. -}
+
+
+type Set a
+    = Set (Dict a ())
+
+
+empty : Set a
+empty =
+    Set Dict.empty
+
+
+isEmpty : Set a -> Bool
+isEmpty (Set dict) =
+    Dict.isEmpty dict
+
+
+size : Set a -> Int
+size (Set dict) =
+    Dict.size dict
+
+
+member : comparable -> Set comparable -> Bool
+member x (Set dict) =
+    Dict.member x dict
+
+
+insert : comparable -> Set comparable -> Set comparable
+insert x (Set dict) =
+    Set (Dict.insert x () dict)
+
+
+remove : comparable -> Set comparable -> Set comparable
+remove x (Set dict) =
+    Set (Dict.remove x dict)
+
+
+toList : Set a -> List a
+toList (Set dict) =
+    Dict.keys dict
+
+
+fromList : List comparable -> Set comparable
+fromList list =
+    List.foldl insert empty list

@@ -288,8 +288,6 @@ func choose(m *Match, env []Value, v Value) (Expr, []Value, Value, error) {
 				return c.Body, env, nil, nil
 			}
 		}
-	default:
-		return nil, nil, nil, &Halt{WrongKind}
 	}
 	if m.Else != nil {
 		return m.Else, env, nil, nil

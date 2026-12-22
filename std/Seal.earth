@@ -1,0 +1,38 @@
+module Seal exposing (open, public, seal, shared)
+
+{-| Agreeing on keys with X25519 and sealing with ChaCha20-Poly1305. -}
+
+
+{-| The public value for a secret of 32 bytes. -}
+public : Bytes -> Bytes
+public secret =
+    Maybe.withDefault Bytes.empty (Core.shared secret (Bytes.fromInt 1 9 ++ Bytes.fromInt 31 0))
+
+
+{-| What both sides get from their own secret and the other's public value. -}
+shared : Bytes -> Bytes -> Maybe Bytes
+shared secret other =
+    if Bytes.length other == 32 then
+        Core.shared secret other
+
+    else
+        Nothing
+
+
+{-| Nonces count up from 0, least part first, as Noise has them. -}
+nonce : Int -> Bytes
+nonce n =
+    Bytes.fromInt 4 0 ++ Bytes.fromList (List.map (\i -> Core.and (Core.shift n (-8 * i)) 255) (List.range 0 7))
+
+
+{-| Seal with a key, a nonce never used before with it, and extra data that is
+checked but not hidden.
+-}
+seal : Bytes -> Int -> Bytes -> Bytes -> Bytes
+seal key n extra plain =
+    Core.seal key (nonce n) extra plain
+
+
+open : Bytes -> Int -> Bytes -> Bytes -> Maybe Bytes
+open key n extra sealed =
+    Core.open key (nonce n) extra sealed

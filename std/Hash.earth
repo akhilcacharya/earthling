@@ -1,0 +1,41 @@
+module Hash exposing (derive, hmac, sha256)
+
+{-| Hashing. -}
+
+
+sha256 : Bytes -> Bytes
+sha256 bytes =
+    Core.sha256 bytes
+
+
+{-| A keyed hash: HMAC with SHA-256. -}
+hmac : Bytes -> Bytes -> Bytes
+hmac key message =
+    let
+        short =
+            if Bytes.length key > 64 then
+                Core.sha256 key
+
+            else
+                key
+
+        padded =
+            Bytes.toInt (short ++ Bytes.fromInt (64 - Bytes.length short) 0)
+
+        mixed byte =
+            Bytes.fromInt 64 (Core.xor padded (Bytes.toInt (Bytes.fromList (List.repeat 64 byte))))
+    in
+    Core.sha256 (mixed 0x5C ++ Core.sha256 (mixed 0x36 ++ message))
+
+
+{-| Two keys from a chaining key and new material: HKDF as Noise uses it. -}
+derive : Bytes -> Bytes -> ( Bytes, Bytes )
+derive chain material =
+    let
+        secret =
+            hmac chain material
+
+        one =
+            hmac secret (Bytes.fromInt 1 1)
+    in
+    ( one, hmac secret (one ++ Bytes.fromInt 1 2) )

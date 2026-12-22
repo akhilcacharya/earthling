@@ -1,0 +1,225 @@
+module BigDict exposing (BigDict, empty, foldl, fromList, get, insert, member, remove, toList)
+
+{-| A Dict that can hold more than fits in memory. Its nodes are boxes, and a
+lookup loads only the ones it passes through.
+-}
+
+
+{-| Leaves hold values in order of key. A branch has each half with the smallest
+key inside it.
+-}
+type BigDict k v
+    = Leaf (List ( k, v ))
+    | Branch (List ( k, Box (BigDict k v) ))
+
+
+{-| The most entries in one node. -}
+widest : Int
+widest =
+    16
+
+
+empty : BigDict k v
+empty =
+    Leaf []
+
+
+{-| The last entry whose key is no larger than the one given. -}
+inside : comparable -> List ( comparable, a ) -> Maybe a
+inside key entries =
+    case entries of
+        [] ->
+            Nothing
+
+        [ ( _, only ) ] ->
+            Just only
+
+        ( _, this ) :: (( next, _ ) :: _ as rest) ->
+            if key < next then
+                Just this
+
+            else
+                inside key rest
+
+
+get : comparable -> BigDict comparable v -> Maybe v
+get key dict =
+    case dict of
+        Branch parts ->
+            Maybe.andThen (\box -> get key (Box.get box)) (inside key parts)
+
+        Leaf entries ->
+            let
+                look left =
+                    case left of
+                        [] ->
+                            Nothing
+
+                        ( k, v ) :: rest ->
+                            case compare k key of
+                                LT ->
+                                    look rest
+
+                                EQ ->
+                                    Just v
+
+                                GT ->
+                                    Nothing
+            in
+            look entries
+
+
+member : comparable -> BigDict comparable v -> Bool
+member key dict =
+    get key dict /= Nothing
+
+
+insert : comparable -> v -> BigDict comparable v -> BigDict comparable v
+insert key value dict =
+    case grow key value dict of
+        [ one ] ->
+            one
+
+        parts ->
+            Branch (List.map entry parts)
+
+
+{-| A node as its parent lists it. -}
+entry : BigDict k v -> ( k, Box (BigDict k v) )
+entry part =
+    ( smallest part, Box.put part )
+
+
+smallest : BigDict k v -> k
+smallest dict =
+    case dict of
+        Leaf (( k, _ ) :: _) ->
+            k
+
+        Branch (( k, _ ) :: _) ->
+            k
+
+        _ ->
+            halt "an empty node has no smallest key"
+
+
+{-| Insert, giving two nodes if one would be too wide. -}
+grow : comparable -> v -> BigDict comparable v -> List (BigDict comparable v)
+grow key value dict =
+    case dict of
+        Leaf entries ->
+            let
+                place left =
+                    case left of
+                        [] ->
+                            [ ( key, value ) ]
+
+                        ( k, v ) :: rest ->
+                            case compare key k of
+                                LT ->
+                                    ( key, value ) :: left
+
+                                EQ ->
+                                    ( key, value ) :: rest
+
+                                GT ->
+                                    ( k, v ) :: place rest
+            in
+            List.map Leaf (halves (place entries))
+
+        Branch parts ->
+            let
+                place left =
+                    case left of
+                        [] ->
+                            []
+
+                        [ ( _, only ) ] ->
+                            List.map entry (grow key value (Box.get only))
+
+                        ( k, this ) :: (( next, _ ) :: _ as rest) ->
+                            if key < next then
+                                List.map entry (grow key value (Box.get this)) ++ rest
+
+                            else
+                                ( k, this ) :: place rest
+            in
+            List.map Branch (halves (place parts))
+
+
+halves : List a -> List (List a)
+halves entries =
+    let
+        size =
+            List.length entries
+    in
+    if size <= widest then
+        [ entries ]
+
+    else
+        [ List.take (size // 2) entries, List.drop (size // 2) entries ]
+
+
+remove : comparable -> BigDict comparable v -> BigDict comparable v
+remove key dict =
+    case dict of
+        Leaf entries ->
+            Leaf (List.filter (\( k, _ ) -> k /= key) entries)
+
+        Branch parts ->
+            let
+                shrink part =
+                    case remove key (Box.get part) of
+                        Leaf [] ->
+                            []
+
+                        Branch [] ->
+                            []
+
+                        less ->
+                            [ entry less ]
+
+                place left =
+                    case left of
+                        [] ->
+                            []
+
+                        [ ( _, only ) ] ->
+                            shrink only
+
+                        ( k, this ) :: (( next, _ ) :: _ as rest) ->
+                            if key < next then
+                                shrink this ++ rest
+
+                            else
+                                ( k, this ) :: place rest
+            in
+            case place parts of
+                [] ->
+                    empty
+
+                [ ( _, only ) ] ->
+                    Box.get only
+
+                fewer ->
+                    Branch fewer
+
+
+foldl : (k -> v -> b -> b) -> b -> BigDict k v -> b
+foldl f start dict =
+    case dict of
+        Leaf entries ->
+            List.foldl (\( k, v ) done -> f k v done) start entries
+
+        Branch parts ->
+            List.foldl (\( _, box ) done -> foldl f done (Box.get box)) start parts
+
+
+toList : BigDict k v -> List ( k, v )
+toList dict =
+    List.reverse (foldl (\k v done -> ( k, v ) :: done) [] dict)
+
+
+fromList : List ( comparable, v ) -> BigDict comparable v
+fromList list =
+    List.foldl (\( k, v ) done -> insert k v done) empty list

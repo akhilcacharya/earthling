@@ -1,0 +1,172 @@
+module Value exposing (Value(..), field, fromBytes, toBytes)
+
+{-| Plain data, the shape everything takes when it crosses a boundary: saved
+state, messages between apps, messages between nodes and messages to the browser.
+-}
+
+
+type Value
+    = VInt Int
+    | VBytes Bytes
+    | VText String
+    | VList (List Value)
+    | VRecord (List ( String, Value ))
+    | VVariant String (List Value)
+
+
+field : String -> Value -> Maybe Value
+field name value =
+    let
+        look fields =
+            case fields of
+                [] ->
+                    Nothing
+
+                ( k, v ) :: rest ->
+                    if k == name then
+                        Just v
+
+                    else
+                        look rest
+    in
+    case value of
+        VRecord all ->
+            look all
+
+        _ ->
+            Nothing
+
+
+{-| A size as 4 bytes, then the bytes themselves. -}
+sized : Bytes -> List Bytes
+sized bytes =
+    [ Bytes.fromInt 4 (Bytes.length bytes), bytes ]
+
+
+toBytes : Value -> Bytes
+toBytes value =
+    let
+        many tag values rest =
+            Bytes.fromInt 1 tag :: Bytes.fromInt 4 (List.length values) :: rest values
+
+        go one =
+            case one of
+                VInt n ->
+                    if n < 0 then
+                        Bytes.fromInt 1 1 :: sized (Core.tobytes (-n))
+
+                    else
+                        Bytes.fromInt 1 0 :: sized (Core.tobytes n)
+
+                VBytes bytes ->
+                    Bytes.fromInt 1 2 :: sized bytes
+
+                VText text ->
+                    Bytes.fromInt 1 3 :: sized (String.toBytes text)
+
+                VList values ->
+                    many 4 values (List.concatMap go)
+
+                VRecord fields ->
+                    many 5 fields (List.concatMap (\( name, v ) -> sized (String.toBytes name) ++ go v))
+
+                VVariant name values ->
+                    (Bytes.fromInt 1 6 :: sized (String.toBytes name)) ++ many 4 values (List.concatMap go)
+    in
+    Bytes.concat (go value)
+
+
+{-| Read what toBytes wrote. The bytes may come from anywhere, so any that make no
+sense give Nothing.
+-}
+fromBytes : Bytes -> Maybe Value
+fromBytes bytes =
+    let
+        size =
+            Bytes.length bytes
+
+        number i =
+            if i + 4 > size then
+                Nothing
+
+            else
+                Just (Bytes.toInt (Bytes.slice i (i + 4) bytes))
+
+        chunk i =
+            Maybe.andThen
+                (\n ->
+                    if i + 4 + n > size then
+                        Nothing
+
+                    else
+                        Just ( Bytes.slice (i + 4) (i + 4 + n) bytes, i + 4 + n )
+                )
+                (number i)
+
+        text i =
+            Maybe.andThen
+                (\( raw, next ) -> Maybe.map (\t -> ( t, next )) (Bytes.toString raw))
+                (chunk i)
+
+        repeat read n i done =
+            if n == 0 then
+                Just ( List.reverse done, i )
+
+            else
+                case read i of
+                    Just ( x, next ) ->
+                        repeat read (n - 1) next (x :: done)
+
+                    Nothing ->
+                        Nothing
+
+        many read i =
+            Maybe.andThen (\n -> repeat read n (i + 4) []) (number i)
+
+        named i =
+            Maybe.andThen
+                (\( name, next ) -> Maybe.map (\( v, after ) -> ( ( name, v ), after )) (go next))
+                (text i)
+
+        go i =
+            if i >= size then
+                Nothing
+
+            else
+                case Bytes.at i bytes of
+                    0 ->
+                        Maybe.map (Tuple.mapFirst (\raw -> VInt (Bytes.toInt raw))) (chunk (i + 1))
+
+                    1 ->
+                        Maybe.map (Tuple.mapFirst (\raw -> VInt (-(Bytes.toInt raw)))) (chunk (i + 1))
+
+                    2 ->
+                        Maybe.map (Tuple.mapFirst VBytes) (chunk (i + 1))
+
+                    3 ->
+                        Maybe.map (Tuple.mapFirst VText) (text (i + 1))
+
+                    4 ->
+                        Maybe.map (Tuple.mapFirst VList) (many go (i + 1))
+
+                    5 ->
+                        Maybe.map (Tuple.mapFirst VRecord) (many named (i + 1))
+
+                    6 ->
+                        Maybe.andThen
+                            (\( name, next ) -> Maybe.map (Tuple.mapFirst (VVariant name)) (many go (next + 1)))
+                            (text (i + 1))
+
+                    _ ->
+                        Nothing
+    in
+    case go 0 of
+        Just ( value, next ) ->
+            if next == size then
+                Just value
+
+            else
+                Nothing
+
+        Nothing ->
+            Nothing

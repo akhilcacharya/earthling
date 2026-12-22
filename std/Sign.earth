@@ -1,0 +1,19 @@
+module Sign exposing (public, sign, verify)
+
+{-| Ed25519 signatures. A secret is any 32 bytes. -}
+
+
+public : Bytes -> Bytes
+public secret =
+    Core.signpublic secret
+
+
+sign : Bytes -> Bytes -> Bytes
+sign secret message =
+    Core.sign secret message
+
+
+{-| Check a message against a public key and a signature. -}
+verify : Bytes -> Bytes -> Bytes -> Bool
+verify key message signature =
+    Core.verify key message signature

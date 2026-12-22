@@ -19,10 +19,12 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math/big"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/akhilcacharya/earthling/core"
+	"github.com/akhilcacharya/earthling/named"
 )
 
 // Parse reads one closed expression.
@@ -41,8 +43,7 @@ func Parse(src string) (e core.Expr, err error) {
 	if r.skip(); r.pos < len(r.src) {
 		r.fail("there is more after the end of the program")
 	}
-	e = (&scope{}).expr(n)
-	return e, core.Check(e, 0)
+	return named.Convert((&scope{}).expr(n))
 }
 
 type syntaxError struct {
@@ -127,81 +128,21 @@ func (r *reader) node() node {
 	return n
 }
 
-// scope is the variables of one function body. Captures come before locals, and
-// how many there are is known only at the end, so uses of them are fixed later.
-type scope struct {
-	outer    *scope
-	captures []string
-	locals   []string
-	fixes    []func(captures int)
+// scope is the names in view, which decide whether a list is a call.
+type scope struct{ names []string }
+
+func (s *scope) knows(name string) bool { return slices.Contains(s.names, name) }
+
+func (s *scope) with(names []string, body node) named.Expr {
+	size := len(s.names)
+	s.names = append(s.names, names...)
+	e := s.expr(body)
+	s.names = s.names[:size]
+	return e
 }
 
-func (s *scope) knows(name string) bool {
-	for ; s != nil; s = s.outer {
-		for _, l := range s.locals {
-			if l == name {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// use writes the index of a known variable to index, now or in finish.
-func (s *scope) use(name string, index *int) {
-	size := len(s.locals)
-	for i := size - 1; i >= 0; i-- {
-		if s.locals[i] == name {
-			*index = size - 1 - i
-			return
-		}
-	}
-	at := -1
-	for i, c := range s.captures {
-		if c == name {
-			at = i
-		}
-	}
-	if at < 0 {
-		at = len(s.captures)
-		s.captures = append(s.captures, name)
-	}
-	s.fixes = append(s.fixes, func(captures int) { *index = size + captures - 1 - at })
-}
-
-func (s *scope) with(names []string, f func()) {
-	size := len(s.locals)
-	s.locals = append(s.locals, names...)
-	f()
-	s.locals = s.locals[:size]
-}
-
-type function struct {
-	name string
-	args []string
-	body node
-}
-
-// group builds functions that share captures and can see each other.
-func (s *scope) group(fs []function) ([]int, []core.Member) {
-	in := &scope{outer: s}
-	for _, f := range fs {
-		in.locals = append(in.locals, f.name)
-	}
-	var members []core.Member
-	for _, f := range fs {
-		in.with(f.args, func() {
-			members = append(members, core.Member{Args: len(f.args), Body: in.expr(f.body)})
-		})
-	}
-	for _, fix := range in.fixes {
-		fix(len(in.captures))
-	}
-	captures := make([]int, len(in.captures))
-	for i, name := range in.captures {
-		s.use(name, &captures[i])
-	}
-	return captures, members
+func (s *scope) function(name string, args []string, body node) named.Function {
+	return named.Function{Name: name, Args: args, Body: s.with(append([]string{name}, args...), body)}
 }
 
 func names(n node) []string {
@@ -236,15 +177,15 @@ func (n node) want(size int, shape string) {
 	}
 }
 
-func (s *scope) exprs(ns []node) []core.Expr {
-	var es []core.Expr
+func (s *scope) exprs(ns []node) []named.Expr {
+	var es []named.Expr
 	for _, n := range ns {
 		es = append(es, s.expr(n))
 	}
 	return es
 }
 
-func (s *scope) expr(n node) core.Expr {
+func (s *scope) expr(n node) named.Expr {
 	if n.atom != "" {
 		return s.atom(n)
 	}
@@ -258,44 +199,42 @@ func (s *scope) expr(n node) core.Expr {
 	switch head {
 	case "let":
 		n.want(4, "(let name value body)")
-		e := &core.Let{Value: s.expr(rest[1])}
-		s.with([]string{rest[0].name()}, func() { e.Body = s.expr(rest[2]) })
-		return e
+		name := rest[0].name()
+		return named.Let{Name: name, Value: s.expr(rest[1]), Body: s.with([]string{name}, rest[2])}
 	case "letrec":
 		n.want(3, "(letrec ((name (args) body) ...) body)")
-		var fs []function
-		var fnames []string
+		var group []string
 		for _, f := range rest[0].list {
 			f.want(3, "(name (args) body)")
-			fs = append(fs, function{f.list[0].name(), names(f.list[1]), f.list[2]})
-			fnames = append(fnames, f.list[0].atom)
+			group = append(group, f.list[0].name())
 		}
-		e := &core.LetRec{}
-		e.Captures, e.Members = s.group(fs)
-		s.with(fnames, func() { e.Body = s.expr(rest[1]) })
+		e := named.LetRec{Body: s.with(group, rest[1])}
+		size := len(s.names)
+		s.names = append(s.names, group...)
+		for _, f := range rest[0].list {
+			e.Functions = append(e.Functions, s.function(f.list[0].atom, names(f.list[1]), f.list[2]))
+		}
+		s.names = s.names[:size]
 		return e
 	case "fn":
-		f := function{}
+		name := ""
 		if len(rest) == 3 {
-			f.name, rest = rest[0].name(), rest[1:]
+			name, rest = rest[0].name(), rest[1:]
 		}
 		if len(rest) != 2 {
 			n.fail("expected (fn (args) body)")
 		}
-		f.args, f.body = names(rest[0]), rest[1]
-		e := &core.Fn{}
-		e.Captures, e.Member = s.group([]function{f})
-		return e
+		return named.Fn{Function: s.function(name, names(rest[0]), rest[1])}
 	case "tag":
 		if len(rest) == 0 {
 			n.fail("expected (tag number fields...)")
 		}
-		return &core.MakeTag{Tag: rest[0].count(), Fields: s.exprs(rest[1:])}
+		return named.Tag{Tag: rest[0].count(), Fields: s.exprs(rest[1:])}
 	case "match":
 		if len(rest) == 0 {
 			n.fail("expected (match subject cases...)")
 		}
-		e := &core.Match{Subject: s.expr(rest[0])}
+		e := named.Match{Subject: s.expr(rest[0])}
 		for i, c := range rest[1:] {
 			c.want(2, "(pattern body)")
 			pattern, body := c.list[0], c.list[1]
@@ -309,14 +248,14 @@ func (s *scope) expr(n node) core.Expr {
 				if !ok {
 					pattern.fail("expected a number, (tag ...) or else")
 				}
-				e.Cases = append(e.Cases, core.Case{Number: &core.Number{Int: num}, Body: s.expr(body)})
+				e.Cases = append(e.Cases, named.Case{Number: &core.Number{Int: num}, Body: s.expr(body)})
 			} else {
 				if len(pattern.list) < 2 || pattern.list[0].atom != "tag" {
 					pattern.fail("expected (tag number names...)")
 				}
-				k := core.Case{Tag: pattern.list[1].count(), Fields: len(pattern.list) - 2}
-				s.with(names(node{list: pattern.list[2:]}), func() { k.Body = s.expr(body) })
-				e.Cases = append(e.Cases, k)
+				fields := names(node{list: pattern.list[2:], line: pattern.line})
+				e.Cases = append(e.Cases, named.Case{Tag: pattern.list[1].count(),
+					Names: fields, Body: s.with(fields, body)})
 			}
 		}
 		return e
@@ -324,7 +263,7 @@ func (s *scope) expr(n node) core.Expr {
 		return s.call(n, rest)
 	}
 	if code, ok := core.OpNamed(head); ok {
-		return &core.Op{Code: code, Args: s.exprs(rest)}
+		return named.Op{Code: code, Args: s.exprs(rest)}
 	}
 	if head != "" {
 		n.fail("%s is not defined", head)
@@ -332,38 +271,36 @@ func (s *scope) expr(n node) core.Expr {
 	return s.call(n, n.list)
 }
 
-func (s *scope) call(n node, parts []node) core.Expr {
+func (s *scope) call(n node, parts []node) named.Expr {
 	if len(parts) < 2 {
 		n.fail("a call needs a function and an argument")
 	}
-	return &core.Call{Func: s.expr(parts[0]), Args: s.exprs(parts[1:])}
+	return named.Call{Func: s.expr(parts[0]), Args: s.exprs(parts[1:])}
 }
 
-func (s *scope) atom(n node) core.Expr {
+func (s *scope) atom(n node) named.Expr {
 	switch c := n.atom[0]; {
 	case c == '"':
 		text, err := strconv.Unquote(n.atom)
 		if err != nil {
 			n.fail("bad text %s", n.atom)
 		}
-		return &core.Lit{Value: core.Bytes(text)}
+		return named.Lit{Value: core.Bytes(text)}
 	case c == '#':
 		data, err := hex.DecodeString(n.atom[1:])
 		if err != nil {
 			n.fail("bad hex %s", n.atom)
 		}
-		return &core.Lit{Value: core.Bytes(data)}
+		return named.Lit{Value: core.Bytes(data)}
 	case c == '-' || c >= '0' && c <= '9':
 		num, ok := new(big.Int).SetString(n.atom, 10)
 		if !ok {
 			n.fail("bad number %s", n.atom)
 		}
-		return &core.Lit{Value: core.Number{Int: num}}
+		return named.Lit{Value: core.Number{Int: num}}
 	}
 	if !s.knows(n.atom) {
 		n.fail("%s is not defined", n.atom)
 	}
-	v := &core.Var{}
-	s.use(n.atom, &v.Index)
-	return v
+	return named.Var{Name: n.atom}
 }

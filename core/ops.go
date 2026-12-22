@@ -1,6 +1,7 @@
 package core
 
 import (
+	"cmp"
 	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -19,9 +20,9 @@ type operation struct {
 	run  func(*run, []Value) (Value, error)
 }
 
-const opAttempt OpCode = 27
+const opAttempt OpCode = 26
 
-var ops [28]operation
+var ops [27]operation
 
 // OpNamed finds an operation by the name used in docs/core.md.
 func OpNamed(name string) (OpCode, bool) {
@@ -33,8 +34,11 @@ func OpNamed(name string) (OpCode, bool) {
 	return 0, false
 }
 
+// Args is how many arguments an operation takes.
+func (c OpCode) Args() int { return ops[c].args }
+
 func init() {
-	ops = [28]operation{
+	ops = [27]operation{
 		{"add", 2, numbers(linear, func(a, b *big.Int) (Value, error) { return Number{new(big.Int).Add(a, b)}, nil })},
 		{"sub", 2, numbers(linear, func(a, b *big.Int) (Value, error) { return Number{new(big.Int).Sub(a, b)}, nil })},
 		{"mul", 2, numbers(product, func(a, b *big.Int) (Value, error) { return Number{new(big.Int).Mul(a, b)}, nil })},
@@ -46,7 +50,10 @@ func init() {
 			_, m, err := divide(a, b)
 			return Number{m}, err
 		})},
-		{"cmp", 2, numbers(linear, func(a, b *big.Int) (Value, error) { return order(a.Cmp(b)), nil })},
+		{"cmp", 2, func(r *run, a []Value) (Value, error) {
+			c, err := r.compare(a[0], a[1], true)
+			return order(c), err
+		}},
 		{"shift", 2, shift},
 		{"and", 2, numbers(linear, func(a, b *big.Int) (Value, error) { return Number{new(big.Int).And(a, b)}, nil })},
 		{"or", 2, numbers(linear, func(a, b *big.Int) (Value, error) { return Number{new(big.Int).Or(a, b)}, nil })},
@@ -56,15 +63,15 @@ func init() {
 		{"slice", 3, slice},
 		{"join", 2, bytesOp(func(b []Bytes) (Value, error) { return b[0] + b[1], nil })},
 		{"read", 2, read},
-		{"bytescmp", 2, bytesOp(func(b []Bytes) (Value, error) {
-			return order(strings.Compare(string(b[0]), string(b[1]))), nil
-		})},
 		{"tonumber", 1, bytesOp(func(b []Bytes) (Value, error) {
 			return Number{new(big.Int).SetBytes([]byte(b[0]))}, nil
 		})},
 		{"tobytes", 1, toBytes},
 
-		{"equal", 2, func(r *run, a []Value) (Value, error) { return r.equal(a[0], a[1]) }},
+		{"equal", 2, func(r *run, a []Value) (Value, error) {
+			c, err := r.compare(a[0], a[1], false)
+			return Bool(c == 0), err
+		}},
 
 		{"sha256", 1, bytesOp(func(b []Bytes) (Value, error) {
 			h := sha256.Sum256([]byte(b[0]))
@@ -278,54 +285,50 @@ func shared(b []Bytes) (Value, error) {
 	return just(Bytes(out)), nil
 }
 
-// equal compares two values, charging for each pair as it is visited.
-func (r *run) equal(a, b Value) (Value, error) {
+// compare gives the order of the first difference between two values, charging for
+// each pair as it is visited. Boxes can be told apart but have no order.
+func (r *run) compare(a, b Value, ordered bool) (int, error) {
 	todo := [][2]Value{{a, b}}
 	for len(todo) > 0 {
 		pair := todo[len(todo)-1]
 		todo = todo[:len(todo)-1]
-		same, handled := false, 0
+		kinds, handled, result := false, 0, 0
 		switch a := pair[0].(type) {
 		case Number:
-			b, ok := pair[1].(Number)
-			if !ok {
-				return nil, &Halt{WrongKind}
+			if b, ok := pair[1].(Number); ok {
+				kinds, handled = true, min(numberSize(a), numberSize(b))
+				result = a.Int.Cmp(b.Int)
 			}
-			handled = min(numberSize(a), numberSize(b))
-			same = a.Int.Cmp(b.Int) == 0
 		case Bytes:
-			b, ok := pair[1].(Bytes)
-			if !ok {
-				return nil, &Halt{WrongKind}
+			if b, ok := pair[1].(Bytes); ok {
+				kinds, handled = true, min(len(a), len(b))
+				result = strings.Compare(string(a), string(b))
 			}
-			handled = min(len(a), len(b))
-			same = a == b
 		case *Tagged:
-			b, ok := pair[1].(*Tagged)
-			if !ok {
-				return nil, &Halt{WrongKind}
-			}
-			same = a.Tag == b.Tag && len(a.Fields) == len(b.Fields)
-			if same {
-				for i := len(a.Fields) - 1; i >= 0; i-- {
-					todo = append(todo, [2]Value{a.Fields[i], b.Fields[i]})
+			if b, ok := pair[1].(*Tagged); ok {
+				kinds = true
+				result = cmp.Or(cmp.Compare(a.Tag, b.Tag), cmp.Compare(len(a.Fields), len(b.Fields)))
+				if result == 0 {
+					for i := len(a.Fields) - 1; i >= 0; i-- {
+						todo = append(todo, [2]Value{a.Fields[i], b.Fields[i]})
+					}
 				}
 			}
 		case Box:
-			b, ok := pair[1].(Box)
-			if !ok {
-				return nil, &Halt{WrongKind}
+			if b, ok := pair[1].(Box); ok && !ordered {
+				kinds = true
+				result = strings.Compare(string(a.Hash[:]), string(b.Hash[:]))
 			}
-			same = a == b
-		default:
-			return nil, &Halt{WrongKind}
+		}
+		if !kinds {
+			return 0, &Halt{WrongKind}
 		}
 		if err := r.spendBytes(64 + int64(handled)); err != nil {
-			return nil, err
+			return 0, err
 		}
-		if !same {
-			return Bool(false), nil
+		if result != 0 {
+			return result, nil
 		}
 	}
-	return Bool(true), nil
+	return 0, nil
 }

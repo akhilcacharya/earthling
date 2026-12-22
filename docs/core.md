@@ -41,8 +41,8 @@ themselves, and every value has a finite encoding.
 
 A tag case gives a tag and a field count, and fits only if both agree. It binds
 the fields in order, the last being index 0. A number case fits an equal Number.
-The first case that fits is used, then the fallback. A match on any value other
-than a Tagged or a Number halts.
+The first case that fits is used, then the fallback, which fits any kind of value.
+With no fallback the match halts. So a match with no cases always halts.
 
 ## Calls
 
@@ -66,13 +66,13 @@ Bytes handled **(new)**. The size of a Number is its shortest big-endian length.
 | shift | size of the number, plus n/8 rounded down when shifting left by n |
 | slice | length of the result |
 | length, read | 0 |
-| equal | 64 for each pair of values visited, plus the smaller size of each pair of Numbers or Bytes |
+| cmp, equal | 64 for each pair of values visited, plus the smaller size of each pair of Numbers or Bytes |
 | put, get | length of the saved form |
 | attempt | 0 |
 | all others | total size of the Number and Bytes arguments |
 
-`equal` visits pairs depth first, left to right, and stops at the first
-difference. For each pair it checks the kinds, then charges for that pair, rounded
+`cmp` and `equal` visit pairs depth first, left to right, and stop at the first
+difference. For each pair they check the kinds, then charge for that pair, rounded
 up.
 
 ## Halting
@@ -103,7 +103,7 @@ A box missing from the store is not a halt. It is a fault in the machine, no
 | 2 | mul | a b | |
 | 3 | div | a b | rounds down; halts on zero |
 | 4 | rem | a b | a - b * div a b |
-| 5 | cmp | a b | LT, EQ, GT |
+| 5 | cmp | a b | LT, EQ, GT for any two values of one kind; see below |
 | 6 | shift | a n | left for positive n, right rounding down for negative |
 | 7 | and | a b | as endless two's complement |
 | 8 | or | a b | |
@@ -112,20 +112,24 @@ A box missing from the store is not a halt. It is a fault in the machine, no
 | 11 | slice | bytes start end | halts outside 0 <= start <= end <= length |
 | 12 | join | a b | |
 | 13 | read | bytes index | Number 0 to 255; halts out of range |
-| 14 | bytescmp | a b | LT, EQ, GT |
-| 15 | tonumber | bytes | unsigned big-endian |
-| 16 | tobytes | number | shortest big-endian; halts if negative |
-| 17 | equal | a b | Bool; halts on a Function or on two different kinds |
-| 18 | sha256 | bytes | |
-| 19 | signpublic | secret | Ed25519; the secret is a 32-byte seed |
-| 20 | sign | secret message | |
-| 21 | verify | public message signature | Bool; False for wrong lengths |
-| 22 | shared | secret public | X25519, Maybe; Nothing if the result is all zero |
-| 23 | seal | key nonce extra plain | ChaCha20-Poly1305, 12-byte nonce |
-| 24 | open | key nonce extra sealed | Maybe |
-| 25 | put | value | Box |
-| 26 | get | box | |
-| 27 | attempt | budget function | Result |
+| 14 | tonumber | bytes | unsigned big-endian |
+| 15 | tobytes | number | shortest big-endian; halts if negative |
+| 16 | equal | a b | Bool; halts on a Function or on two different kinds |
+| 17 | sha256 | bytes | |
+| 18 | signpublic | secret | Ed25519; the secret is a 32-byte seed |
+| 19 | sign | secret message | |
+| 20 | verify | public message signature | Bool; False for wrong lengths |
+| 21 | shared | secret public | X25519, Maybe; Nothing if the result is all zero |
+| 22 | seal | key nonce extra plain | ChaCha20-Poly1305, 12-byte nonce |
+| 23 | open | key nonce extra sealed | Maybe |
+| 24 | put | value | Box |
+| 25 | get | box | |
+| 26 | attempt | budget function | Result |
+
+`cmp` orders Numbers by size, Bytes byte by byte, and Tagged values by tag, then
+field count, then fields in order. Lists and tuples so order as they do in Elm. It
+halts on a Function or a Box. One operation covers every kind because code that
+works on any comparable type cannot know which kind it has. **(new)**
 
 Secrets, X25519 public values, keys and nonces of the wrong length halt with
 reason 3. The X25519 public value of a secret is `shared` with the base point, 9.

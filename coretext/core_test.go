@@ -49,7 +49,9 @@ func TestResults(t *testing.T) {
 		{`(shift 3 70)`, "3541774862152233910272"}, {`(shift -5 -1)`, "-3"}, {`(shift -5 -999)`, "-1"},
 		{`(shift 5 -99999999999999999999999)`, "0"}, {`(shift 0 9)`, "0"},
 		{`(and -1 255)`, "255"}, {`(or -256 1)`, "-255"}, {`(xor -1 1)`, "-2"},
-		{`(cmp 1 2)`, "(tag 0)"}, {`(cmp 2 2)`, "(tag 1)"}, {`(bytescmp "b" "a")`, "(tag 2)"},
+		{`(cmp 1 2)`, "(tag 0)"}, {`(cmp 2 2)`, "(tag 1)"}, {`(cmp "b" "a")`, "(tag 2)"}, {`(cmp "ab" "b")`, "(tag 0)"},
+		{`(cmp (tag 1 2 (tag 0)) (tag 1 2 (tag 1 0 (tag 0))))`, "(tag 0)"}, {`(cmp (tag 0) (tag 1 9))`, "(tag 0)"},
+		{`(match "x" (1 2) (else "other"))`, `"other"`},
 		{`(length "héllo")`, "6"}, {`(slice "hello" 1 3)`, `"el"`}, {`(slice "" 0 0)`, `""`}, {`(join "ab" "cd")`, `"abcd"`},
 		{`(read "abc" 1)`, "98"}, {`(tonumber #000100)`, "256"}, {`(tobytes 256)`, `"\x01\x00"`}, {`(tobytes 0)`, `""`},
 		{`(equal (tag 1 2 "x") (tag 1 2 "x"))`, "(tag 1)"}, {`(equal (tag 1 2) (tag 1 3))`, "(tag 0)"},
@@ -111,7 +113,9 @@ func TestHalts(t *testing.T) {
 		want core.Reason
 	}{
 		{`(match (tag 1 2) ((tag 1) 0) ((tag 2 x) 0))`, core.NoCase},
-		{`(match "x" (else 1))`, core.WrongKind},
+		{`(match "x")`, core.NoCase},
+		{`(cmp (put 1) (put 1))`, core.WrongKind},
+		{`(cmp 1 "1")`, core.WrongKind},
 		{`(call 3 4)`, core.WrongKind},
 		{`(equal (fn (x) x) (fn (x) x))`, core.WrongKind},
 		{`(equal 1 "1")`, core.WrongKind},
@@ -235,7 +239,7 @@ func TestBoxes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	use := &core.Call{Func: &core.Op{Code: 26, Args: []core.Expr{&core.Lit{Value: box}}},
+	use := &core.Call{Func: &core.Op{Code: 25, Args: []core.Expr{&core.Lit{Value: box}}},
 		Args: []core.Expr{&core.Lit{Value: core.Int(41)}}}
 	load := func(h core.Hash) ([]byte, error) {
 		if data, ok := first.New[h]; ok {

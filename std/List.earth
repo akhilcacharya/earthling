@@ -1,0 +1,332 @@
+module List exposing (all, any, append, concat, concatMap, drop, filter, filterMap, foldl, foldr, head, indexedMap, intersperse, isEmpty, last, length, map, map2, maximum, member, minimum, partition, range, repeat, reverse, singleton, sort, sortBy, sortWith, sum, tail, take, unzip)
+
+{-| Lists. -}
+
+
+singleton : a -> List a
+singleton x =
+    [ x ]
+
+
+isEmpty : List a -> Bool
+isEmpty list =
+    case list of
+        [] ->
+            True
+
+        _ ->
+            False
+
+
+head : List a -> Maybe a
+head list =
+    case list of
+        [] ->
+            Nothing
+
+        x :: _ ->
+            Just x
+
+
+last : List a -> Maybe a
+last list =
+    head (reverse list)
+
+
+tail : List a -> Maybe (List a)
+tail list =
+    case list of
+        [] ->
+            Nothing
+
+        _ :: rest ->
+            Just rest
+
+
+length : List a -> Int
+length list =
+    foldl (\_ n -> n + 1) 0 list
+
+
+foldl : (a -> b -> b) -> b -> List a -> b
+foldl f start list =
+    case list of
+        [] ->
+            start
+
+        x :: rest ->
+            foldl f (f x start) rest
+
+
+foldr : (a -> b -> b) -> b -> List a -> b
+foldr f start list =
+    case list of
+        [] ->
+            start
+
+        x :: rest ->
+            f x (foldr f start rest)
+
+
+map : (a -> b) -> List a -> List b
+map f list =
+    case list of
+        [] ->
+            []
+
+        x :: rest ->
+            f x :: map f rest
+
+
+map2 : (a -> b -> c) -> List a -> List b -> List c
+map2 f one two =
+    case ( one, two ) of
+        ( x :: xs, y :: ys ) ->
+            f x y :: map2 f xs ys
+
+        _ ->
+            []
+
+
+indexedMap : (Int -> a -> b) -> List a -> List b
+indexedMap f list =
+    let
+        go n items =
+            case items of
+                [] ->
+                    []
+
+                x :: rest ->
+                    f n x :: go (n + 1) rest
+    in
+    go 0 list
+
+
+filter : (a -> Bool) -> List a -> List a
+filter keep list =
+    case list of
+        [] ->
+            []
+
+        x :: rest ->
+            if keep x then
+                x :: filter keep rest
+
+            else
+                filter keep rest
+
+
+filterMap : (a -> Maybe b) -> List a -> List b
+filterMap f list =
+    case list of
+        [] ->
+            []
+
+        x :: rest ->
+            case f x of
+                Just y ->
+                    y :: filterMap f rest
+
+                Nothing ->
+                    filterMap f rest
+
+
+partition : (a -> Bool) -> List a -> ( List a, List a )
+partition test list =
+    foldr
+        (\x ( yes, no ) ->
+            if test x then
+                ( x :: yes, no )
+
+            else
+                ( yes, x :: no )
+        )
+        ( [], [] )
+        list
+
+
+reverse : List a -> List a
+reverse list =
+    foldl (\x done -> x :: done) [] list
+
+
+member : a -> List a -> Bool
+member x list =
+    any (\y -> x == y) list
+
+
+any : (a -> Bool) -> List a -> Bool
+any test list =
+    case list of
+        [] ->
+            False
+
+        x :: rest ->
+            test x || any test rest
+
+
+all : (a -> Bool) -> List a -> Bool
+all test list =
+    case list of
+        [] ->
+            True
+
+        x :: rest ->
+            test x && all test rest
+
+
+sum : List Int -> Int
+sum list =
+    foldl (+) 0 list
+
+
+maximum : List comparable -> Maybe comparable
+maximum list =
+    case list of
+        [] ->
+            Nothing
+
+        x :: rest ->
+            Just (foldl max x rest)
+
+
+minimum : List comparable -> Maybe comparable
+minimum list =
+    case list of
+        [] ->
+            Nothing
+
+        x :: rest ->
+            Just (foldl min x rest)
+
+
+append : List a -> List a -> List a
+append one two =
+    one ++ two
+
+
+concat : List (List a) -> List a
+concat lists =
+    foldr append [] lists
+
+
+concatMap : (a -> List b) -> List a -> List b
+concatMap f list =
+    concat (map f list)
+
+
+intersperse : a -> List a -> List a
+intersperse between list =
+    case list of
+        x :: y :: rest ->
+            x :: between :: intersperse between (y :: rest)
+
+        _ ->
+            list
+
+
+range : Int -> Int -> List Int
+range low high =
+    let
+        go n done =
+            if n < low then
+                done
+
+            else
+                go (n - 1) (n :: done)
+    in
+    go high []
+
+
+repeat : Int -> a -> List a
+repeat n x =
+    if n <= 0 then
+        []
+
+    else
+        x :: repeat (n - 1) x
+
+
+take : Int -> List a -> List a
+take n list =
+    if n <= 0 then
+        []
+
+    else
+        case list of
+            [] ->
+                []
+
+            x :: rest ->
+                x :: take (n - 1) rest
+
+
+drop : Int -> List a -> List a
+drop n list =
+    if n <= 0 then
+        list
+
+    else
+        case list of
+            [] ->
+                []
+
+            _ :: rest ->
+                drop (n - 1) rest
+
+
+unzip : List ( a, b ) -> ( List a, List b )
+unzip pairs =
+    foldr (\( a, b ) ( xs, ys ) -> ( a :: xs, b :: ys )) ( [], [] ) pairs
+
+
+sort : List comparable -> List comparable
+sort list =
+    sortWith compare list
+
+
+sortBy : (a -> comparable) -> List a -> List a
+sortBy key list =
+    sortWith (\x y -> compare (key x) (key y)) list
+
+
+{-| Sort by merging. Equal items keep their order. -}
+sortWith : (a -> a -> Order) -> List a -> List a
+sortWith order list =
+    let
+        merge one two =
+            case ( one, two ) of
+                ( [], _ ) ->
+                    two
+
+                ( _, [] ) ->
+                    one
+
+                ( x :: xs, y :: ys ) ->
+                    case order x y of
+                        GT ->
+                            y :: merge one ys
+
+                        _ ->
+                            x :: merge xs two
+
+        pairs lists =
+            case lists of
+                one :: two :: rest ->
+                    merge one two :: pairs rest
+
+                _ ->
+                    lists
+
+        go lists =
+            case lists of
+                [] ->
+                    []
+
+                [ one ] ->
+                    one
+
+                _ ->
+                    go (pairs lists)
+    in
+    go (map singleton list)

@@ -1,0 +1,77 @@
+module Time exposing (Time, addSeconds, toText)
+
+{-| Moments, in milliseconds since the start of 1970 in UTC. -}
+
+
+type alias Time =
+    Int
+
+
+addSeconds : Int -> Time -> Time
+addSeconds seconds time =
+    time + seconds * 1000
+
+
+{-| Such as 2026-12-21 22:46:07. -}
+toText : Time -> String
+toText time =
+    let
+        seconds =
+            Core.div time 1000
+
+        two n =
+            String.padLeft 2 '0' (String.fromInt n)
+
+        -- Count years from March, so that leap days come last.
+        z =
+            Core.div seconds 86400 + 719468
+
+        era =
+            Core.div z 146097
+
+        dayOfEra =
+            Core.rem z 146097
+
+        yearOfEra =
+            (dayOfEra - dayOfEra // 1460 + dayOfEra // 36524 - dayOfEra // 146096) // 365
+
+        dayOfYear =
+            dayOfEra - (365 * yearOfEra + yearOfEra // 4 - yearOfEra // 100)
+
+        shifted =
+            (5 * dayOfYear + 2) // 153
+
+        day =
+            dayOfYear - (153 * shifted + 2) // 5 + 1
+
+        month =
+            if shifted < 10 then
+                shifted + 3
+
+            else
+                shifted - 9
+
+        year =
+            yearOfEra
+                + era
+                * 400
+                + (if month <= 2 then
+                    1
+
+                   else
+                    0
+                  )
+    in
+    String.concat
+        [ String.fromInt year
+        , "-"
+        , two month
+        , "-"
+        , two day
+        , " "
+        , two (modBy 24 (Core.div seconds 3600))
+        , ":"
+        , two (modBy 60 (Core.div seconds 60))
+        , ":"
+        , two (modBy 60 seconds)
+        ]

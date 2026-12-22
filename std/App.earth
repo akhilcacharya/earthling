@@ -1,0 +1,154 @@
+module App exposing (App, Command(..), Context, Effect(..), Exposed, Grant(..), Host, Id, Incoming(..), Name, Package, Running(..), Screen, Unknown, open, run)
+
+{-| What an app is, and everything it can be told or ask for. -}
+
+
+type alias App model msg =
+    { init : model
+    , incoming : Incoming -> Maybe msg
+    , update : Context -> msg -> model -> ( model, List Effect )
+    , view : model -> Html msg
+    , codec : Codec model
+    }
+
+
+type alias Context =
+    { time : Time, random : Bytes }
+
+
+type alias Name =
+    String
+
+
+type alias Host =
+    String
+
+
+type alias Id =
+    Int
+
+
+type alias Screen =
+    Value
+
+
+type Incoming
+    = Started
+    | Timer String
+    | Fetched String (Result FetchError Response)
+    | Web Id Request
+    | Told Name Value
+    | Packet String Bytes
+    | Line String
+
+
+type Effect
+    = SetTimer String Time
+    | CancelTimer String
+    | Fetch String Request
+    | Respond Id Response
+    | Tell Name Value
+    | Print String
+    | SendPacket String Bytes
+    | Perform Command
+
+
+type Grant
+    = Timers
+    | WebServe
+    | WebFetch (List Host)
+    | PeerLink
+    | Console
+    | Talk Name
+    | Admin
+
+
+type Command
+    = Install Name (Box Package) (List Grant)
+    | Upgrade Name (Box Package)
+    | Remove Name
+    | ReplaceKernel (Box Package)
+    | SetBudget Int
+
+
+{-| A compiled module. Each name it exposes has a stamp of its type. -}
+type alias Package =
+    { name : String
+    , source : Bytes
+    , exposed : List Exposed
+    }
+
+
+type alias Exposed =
+    { name : String, stamp : String, value : Box Unknown }
+
+
+{-| A value whose type is known only from its stamp. -}
+type Unknown
+    = Unknown
+
+
+{-| An app part way through its life, with its model hidden inside. -}
+type Running
+    = Running
+        { receive : Context -> Incoming -> ( Running, List Effect )
+        , screen : () -> Screen
+        , click : Context -> Int -> String -> ( Running, List Effect )
+        , save : () -> Value
+        }
+
+
+run : App model msg -> model -> Running
+run app model =
+    let
+        update context msg =
+            let
+                ( next, effects ) =
+                    app.update context msg model
+            in
+            ( run app next, effects )
+
+        nothing =
+            ( run app model, [] )
+    in
+    Running
+        { receive =
+            \context event ->
+                case app.incoming event of
+                    Just msg ->
+                        update context msg
+
+                    Nothing ->
+                        nothing
+        , screen = \_ -> Html.toValue (app.view model)
+        , click =
+            \context number words ->
+                case Html.handler number (app.view model) of
+                    Just make ->
+                        update context (make words)
+
+                    Nothing ->
+                        nothing
+        , save = \_ -> app.codec.encode model
+        }
+
+
+{-| The value in a package that has a name and a stamp. The stamp is the promise
+that makes the change of type safe.
+-}
+open : String -> String -> Package -> Maybe a
+open name stamp package =
+    let
+        look left =
+            case left of
+                [] ->
+                    Nothing
+
+                one :: rest ->
+                    if one.name == name && one.stamp == stamp then
+                        Just (Core.cast (Box.get one.value))
+
+                    else
+                        look rest
+    in
+    look package.exposed

@@ -1,0 +1,28 @@
+module Tuple exposing (first, mapFirst, mapSecond, pair, second)
+
+{-| Pairs. -}
+
+
+pair : a -> b -> ( a, b )
+pair a b =
+    ( a, b )
+
+
+first : ( a, b ) -> a
+first ( a, _ ) =
+    a
+
+
+second : ( a, b ) -> b
+second ( _, b ) =
+    b
+
+
+mapFirst : (a -> c) -> ( a, b ) -> ( c, b )
+mapFirst f ( a, b ) =
+    ( f a, b )
+
+
+mapSecond : (b -> c) -> ( a, b ) -> ( a, c )
+mapSecond f ( a, b ) =
+    ( a, f b )

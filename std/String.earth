@@ -1,0 +1,306 @@
+module String exposing (concat, contains, dropLeft, find, fromChar, fromInt, fromList, isEmpty, join, left, length, padLeft, repeat, replace, split, startsWith, toBytes, toInt, toList, trim)
+
+{-| Text. Join two with `++`. -}
+
+
+isEmpty : String -> Bool
+isEmpty text =
+    text == ""
+
+
+toBytes : String -> Bytes
+toBytes text =
+    Core.cast text
+
+
+{-| How many characters, not bytes. -}
+length : String -> Int
+length text =
+    let
+        bytes =
+            toBytes text
+
+        size =
+            Core.length bytes
+
+        go i n =
+            if i >= size then
+                n
+
+            else
+                go (i + width (Core.read bytes i)) (n + 1)
+    in
+    go 0 0
+
+
+{-| How many bytes a character has, going by its first. -}
+width : Int -> Int
+width first =
+    if first < 0x80 then
+        1
+
+    else if first < 0xE0 then
+        2
+
+    else if first < 0xF0 then
+        3
+
+    else
+        4
+
+
+toList : String -> List Char
+toList text =
+    let
+        bytes =
+            toBytes text
+
+        size =
+            Core.length bytes
+
+        more i =
+            Core.and (Core.read bytes i) 63
+
+        go i =
+            if i >= size then
+                []
+
+            else
+                let
+                    first =
+                        Core.read bytes i
+                in
+                if first < 0x80 then
+                    Char.fromCode first :: go (i + 1)
+
+                else if first < 0xE0 then
+                    Char.fromCode ((first - 0xC0) * 64 + more (i + 1)) :: go (i + 2)
+
+                else if first < 0xF0 then
+                    Char.fromCode (((first - 0xE0) * 64 + more (i + 1)) * 64 + more (i + 2)) :: go (i + 3)
+
+                else
+                    Char.fromCode ((((first - 0xF0) * 64 + more (i + 1)) * 64 + more (i + 2)) * 64 + more (i + 3)) :: go (i + 4)
+    in
+    go 0
+
+
+fromChar : Char -> String
+fromChar char =
+    let
+        code =
+            Char.toCode char
+
+        tailByte by =
+            128 + Core.and (Core.shift code (-by)) 63
+    in
+    Core.cast
+        (if code < 0x80 then
+            Bytes.fromInt 1 code
+
+         else if code < 0x0800 then
+            Bytes.fromList [ 0xC0 + Core.shift code -6, tailByte 0 ]
+
+         else if code < 0x010000 then
+            Bytes.fromList [ 0xE0 + Core.shift code -12, tailByte 6, tailByte 0 ]
+
+         else
+            Bytes.fromList [ 0xF0 + Core.shift code -18, tailByte 12, tailByte 6, tailByte 0 ]
+        )
+
+
+fromList : List Char -> String
+fromList chars =
+    concat (List.map fromChar chars)
+
+
+concat : List String -> String
+concat list =
+    Core.cast (Bytes.concat (Core.cast list))
+
+
+join : String -> List String -> String
+join between list =
+    concat (List.intersperse between list)
+
+
+repeat : Int -> String -> String
+repeat n text =
+    concat (List.repeat n text)
+
+
+left : Int -> String -> String
+left n text =
+    fromList (List.take n (toList text))
+
+
+dropLeft : Int -> String -> String
+dropLeft n text =
+    fromList (List.drop n (toList text))
+
+
+padLeft : Int -> Char -> String -> String
+padLeft size char text =
+    repeat (size - length text) (fromChar char) ++ text
+
+
+startsWith : String -> String -> Bool
+startsWith start text =
+    let
+        a =
+            toBytes start
+
+        b =
+            toBytes text
+    in
+    Core.length a <= Core.length b && Core.slice b 0 (Core.length a) == a
+
+
+{-| The byte where one text first appears in another, from a given byte on. -}
+find : String -> Int -> String -> Maybe Int
+find part from text =
+    let
+        wanted =
+            toBytes part
+
+        bytes =
+            toBytes text
+
+        size =
+            Core.length wanted
+
+        end =
+            Core.length bytes - size
+
+        first =
+            Bytes.at 0 wanted
+
+        go i =
+            if i > end then
+                Nothing
+
+            else if size == 0 || (Core.read bytes i == first && Core.slice bytes i (i + size) == wanted) then
+                Just i
+
+            else
+                go (i + 1)
+    in
+    go (max 0 from)
+
+
+contains : String -> String -> Bool
+contains part text =
+    find part 0 text /= Nothing
+
+
+split : String -> String -> List String
+split between text =
+    let
+        bytes =
+            toBytes text
+
+        size =
+            Core.length (toBytes between)
+
+        go from =
+            case find between from text of
+                Nothing ->
+                    [ Core.cast (Bytes.dropLeft from bytes) ]
+
+                Just i ->
+                    Core.cast (Core.slice bytes from i) :: go (i + size)
+    in
+    if size == 0 then
+        List.map fromChar (toList text)
+
+    else
+        go 0
+
+
+replace : String -> String -> String -> String
+replace old new text =
+    join new (split old text)
+
+
+trim : String -> String
+trim text =
+    let
+        bytes =
+            toBytes text
+
+        blank i =
+            Char.isSpace (Char.fromCode (Core.read bytes i))
+
+        start i =
+            if i < Core.length bytes && blank i then
+                start (i + 1)
+
+            else
+                i
+
+        end low i =
+            if i > low && blank (i - 1) then
+                end low (i - 1)
+
+            else
+                i
+
+        from =
+            start 0
+    in
+    Core.cast (Core.slice bytes from (end from (Core.length bytes)))
+
+
+fromInt : Int -> String
+fromInt n =
+    let
+        go rest done =
+            if rest < 10 then
+                Bytes.fromInt 1 (48 + rest) :: done
+
+            else
+                go (Core.div rest 10) (Bytes.fromInt 1 (48 + Core.rem rest 10) :: done)
+    in
+    if n < 0 then
+        "-" ++ fromInt (-n)
+
+    else
+        Core.cast (Bytes.concat (go n []))
+
+
+toInt : String -> Maybe Int
+toInt text =
+    let
+        bytes =
+            toBytes text
+
+        size =
+            Core.length bytes
+
+        go i n =
+            if i >= size then
+                Just n
+
+            else
+                let
+                    digit =
+                        Core.read bytes i - 48
+                in
+                if digit < 0 || digit > 9 then
+                    Nothing
+
+                else
+                    go (i + 1) (n * 10 + digit)
+    in
+    if size == 0 then
+        Nothing
+
+    else if Core.read bytes 0 == 45 then
+        if size == 1 then
+            Nothing
+
+        else
+            Maybe.map negate (go 1 0)
+
+    else
+        go 0 0

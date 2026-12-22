@@ -1,0 +1,13 @@
+module Box exposing (get, put)
+
+{-| Large values kept on disk until they are read. -}
+
+
+put : a -> Box a
+put value =
+    Core.put value
+
+
+get : Box a -> a
+get box =
+    Core.get box

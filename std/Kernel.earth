@@ -1,0 +1,850 @@
+module Kernel exposing (Kernel, Saved, SavedApp, kernel)
+
+{-| The kernel routes each event to the right app, checks what the app asks for,
+and installs, upgrades and removes apps.
+-}
+
+import Driver exposing (Event, EventBody(..), Machine(..))
+
+
+{-| What a kernel package holds: a way to start afresh, and a way to carry on from
+what another kernel saved.
+-}
+type alias Kernel =
+    { start : () -> Machine
+    , restore : Saved -> Result String Machine
+    }
+
+
+type alias Saved =
+    { apps : List SavedApp
+    , timers : List ( Int, Alarm )
+    , waiting : List ( Int, Waiting )
+    , sockets : List ( Int, Name )
+    , removed : List ( Name, Value )
+    , nextId : Int
+    , budget : Int
+    }
+
+
+type alias SavedApp =
+    { name : Name
+    , package : Box Package
+    , grants : List Grant
+    , failures : Int
+    , version : Int
+    , model : Value
+    }
+
+
+type alias State =
+    { apps : Dict Name Installed
+    , timers : Dict Int Alarm
+    , waiting : Dict Int Waiting
+    , sockets : Dict Int Name
+    , removed : Dict Name Value
+    , nextId : Int
+    , budget : Int
+    }
+
+
+type alias Installed =
+    { running : Running
+    , grants : List Grant
+    , package : Box Package
+    , failures : Int
+    , version : Int
+    }
+
+
+type alias Alarm =
+    { app : Name, label : String, at : Time }
+
+
+{-| What a reply is for. -}
+type Waiting
+    = ForFetch Name String
+    | ForRequest Name
+
+
+{-| Something for an app to do. -}
+type Work
+    = Give Name Incoming
+    | Click Name Int String
+
+
+{-| A step part way through: the state so far, effects with the newest first, apps
+whose screens may have changed, and things to tell whoever is watching.
+-}
+type alias Progress =
+    { state : State
+    , effects : List Driver.Effect
+    , touched : Set Name
+    , notices : List ( Name, String )
+    , runs : Int
+    }
+
+
+kernel : Kernel
+kernel =
+    { start =
+        \_ ->
+            machine
+                { apps = Dict.empty
+                , timers = Dict.empty
+                , waiting = Dict.empty
+                , sockets = Dict.empty
+                , removed = Dict.empty
+                , nextId = 1
+                , budget = 100000000
+                }
+    , restore = restore
+    }
+
+
+machine : State -> Machine
+machine state =
+    Machine { step = step state, budget = state.budget }
+
+
+step : State -> Event -> ( Machine, List Driver.Effect )
+step state event =
+    let
+        begin =
+            { state = state, effects = [], touched = Set.empty, notices = [], runs = 0 }
+    in
+    case event.body of
+        Commanded id (ReplaceKernel box) ->
+            replaceKernel state id box
+
+        _ ->
+            let
+                progress =
+                    showChanges (handle event begin)
+            in
+            ( machine progress.state, List.reverse progress.effects )
+
+
+handle : Event -> Progress -> Progress
+handle event progress =
+    let
+        state =
+            progress.state
+    in
+    case event.body of
+        Created _ ->
+            progress
+
+        Booted ->
+            reboot event progress
+
+        TimerFired id ->
+            case Dict.get id state.timers of
+                Just alarm ->
+                    work event [ Give alarm.app (Timer alarm.label) ] { progress | state = { state | timers = Dict.remove id state.timers } }
+
+                Nothing ->
+                    progress
+
+        FetchDone id result ->
+            case Dict.get id state.waiting of
+                Just (ForFetch app label) ->
+                    work event [ Give app (Fetched label result) ] (settled id progress)
+
+                _ ->
+                    progress
+
+        WebRequest id request ->
+            webRequest event id request progress
+
+        SocketOpened id ->
+            emit (Driver.SocketSend id (appList state)) progress
+
+        SocketClosed id ->
+            { progress | state = { state | sockets = Dict.remove id state.sockets } }
+
+        SocketMessage id value ->
+            socketMessage event id value progress
+
+        PeerBytes from bytes ->
+            case holder PeerLink state of
+                Just app ->
+                    work event [ Give app (Packet from bytes) ] progress
+
+                Nothing ->
+                    progress
+
+        ConsoleLine line ->
+            case holder Console state of
+                Just app ->
+                    work event [ Give app (Line line) ] progress
+
+                Nothing ->
+                    progress
+
+        Commanded id command ->
+            case perform event command progress of
+                Ok ( done, next ) ->
+                    emit (Driver.CommandDone id (Ok done)) next
+
+                Err why ->
+                    emit (Driver.CommandDone id (Err why)) progress
+
+
+emit : Driver.Effect -> Progress -> Progress
+emit effect progress =
+    { progress | effects = effect :: progress.effects }
+
+
+settled : Int -> Progress -> Progress
+settled id progress =
+    let
+        state =
+            progress.state
+    in
+    { progress | state = { state | waiting = Dict.remove id state.waiting } }
+
+
+{-| The first app with a grant. -}
+holder : Grant -> State -> Maybe Name
+holder grant state =
+    Dict.toList state.apps
+        |> List.filter (\( _, app ) -> List.member grant app.grants)
+        |> List.head
+        |> Maybe.map Tuple.first
+
+
+{-| After a restart every socket and web request is gone, and so is any fetch that
+was under way. Timers are set again.
+-}
+reboot : Event -> Progress -> Progress
+reboot event progress =
+    let
+        state =
+            progress.state
+
+        lost ( _, waiting ) =
+            case waiting of
+                ForFetch app label ->
+                    Just (Give app (Fetched label (Err (NoAnswer "the node restarted"))))
+
+                ForRequest _ ->
+                    Nothing
+
+        set ( id, alarm ) =
+            Driver.SetTimer id alarm.at
+    in
+    work event
+        (List.filterMap lost (Dict.toList state.waiting))
+        { progress
+            | state = { state | sockets = Dict.empty, waiting = Dict.empty }
+            , effects = List.map set (Dict.toList state.timers)
+        }
+
+
+
+-- RUNNING APPS
+
+
+{-| No event may set off more runs than this, however apps tell each other things,
+so that their shares can never add up to the whole budget.
+-}
+mostRuns : Int
+mostRuns =
+    10
+
+
+work : Event -> List Work -> Progress -> Progress
+work event list progress =
+    case list of
+        [] ->
+            progress
+
+        first :: rest ->
+            if progress.runs >= mostRuns then
+                emit (Driver.Print "Too many messages between apps. The rest were dropped.") progress
+
+            else
+                let
+                    ( next, more ) =
+                        runApp event first { progress | runs = progress.runs + 1 }
+                in
+                work event (rest ++ more) next
+
+
+runApp : Event -> Work -> Progress -> ( Progress, List Work )
+runApp event job progress =
+    let
+        state =
+            progress.state
+
+        name =
+            case job of
+                Give app _ ->
+                    app
+
+                Click app _ _ ->
+                    app
+
+        -- Every run gets random bytes of its own.
+        context =
+            { time = event.time
+            , random = Hash.sha256 (event.random ++ Bytes.fromInt 4 progress.runs)
+            }
+
+        go app =
+            case ( job, app.running ) of
+                ( Give _ incoming, Running running ) ->
+                    running.receive context incoming
+
+                ( Click _ number words, Running running ) ->
+                    running.click context number words
+    in
+    case Dict.get name state.apps of
+        Nothing ->
+            ( progress, [] )
+
+        Just app ->
+            case Core.attempt (state.budget // 20) (\_ -> go app) of
+                Ok ( running, effects ) ->
+                    let
+                        ran =
+                            { progress
+                                | state = { state | apps = Dict.insert name { app | running = running, version = app.version + 1 } state.apps }
+                                , touched = Set.insert name progress.touched
+                            }
+                    in
+                    List.foldl (\effect ( so, more ) -> ask event name app.grants effect so |> Tuple.mapSecond (\new -> more ++ new)) ( ran, [] ) effects
+
+                Err reason ->
+                    let
+                        why =
+                            failure reason
+
+                        failed =
+                            { progress
+                                | state = { state | apps = Dict.insert name { app | failures = app.failures + 1, version = app.version + 1 } state.apps }
+                                , touched = Set.insert name progress.touched
+                            }
+                    in
+                    ( failed
+                        |> notice name (name ++ " " ++ why ++ ". It lost that event and nothing else.")
+                        |> refuseRequest job
+                    , []
+                    )
+
+
+failure : Int -> String
+failure reason =
+    case reason of
+        0 ->
+            "used up its budget"
+
+        _ ->
+            "halted"
+
+
+notice : Name -> String -> Progress -> Progress
+notice name words progress =
+    emit (Driver.Print words) { progress | notices = ( name, words ) :: progress.notices }
+
+
+{-| A web request whose app failed still gets an answer. -}
+refuseRequest : Work -> Progress -> Progress
+refuseRequest job progress =
+    case job of
+        Give _ (Web id _) ->
+            settled id (emit (Driver.WebResponse id (Http.text 500 "The app failed.")) progress)
+
+        _ ->
+            progress
+
+
+{-| Carry out one effect of an app, if it has the grant. -}
+ask : Event -> Name -> List Grant -> Effect -> Progress -> ( Progress, List Work )
+ask event name grants effect progress =
+    let
+        state =
+            progress.state
+
+        needs grant what next =
+            if List.member grant grants then
+                ( next (), [] )
+
+            else
+                refused what
+
+        refused what =
+            ( notice name ("Refused: " ++ name ++ " has no grant to " ++ what ++ ".") progress, [] )
+
+        without label =
+            Dict.filter (\_ alarm -> alarm.app /= name || alarm.label /= label) state.timers
+
+        cancelled label =
+            Dict.toList state.timers
+                |> List.filter (\( _, alarm ) -> alarm.app == name && alarm.label == label)
+                |> List.map (\( id, _ ) -> Driver.CancelTimer id)
+    in
+    case effect of
+        SetTimer label at ->
+            needs Timers
+                "set timers"
+                (\_ ->
+                    { progress
+                        | state =
+                            { state
+                                | timers = Dict.insert state.nextId { app = name, label = label, at = at } (without label)
+                                , nextId = state.nextId + 1
+                            }
+                        , effects = Driver.SetTimer state.nextId at :: (cancelled label ++ progress.effects)
+                    }
+                )
+
+        CancelTimer label ->
+            needs Timers
+                "cancel timers"
+                (\_ -> { progress | state = { state | timers = without label }, effects = cancelled label ++ progress.effects })
+
+        Fetch label request ->
+            let
+                host =
+                    hostOf request.url
+
+                allowed grant =
+                    case grant of
+                        WebFetch hosts ->
+                            List.member host hosts
+
+                        _ ->
+                            False
+            in
+            if List.any allowed grants then
+                ( { progress
+                    | state = { state | waiting = Dict.insert state.nextId (ForFetch name label) state.waiting, nextId = state.nextId + 1 }
+                    , effects = Driver.Fetch state.nextId request :: progress.effects
+                  }
+                , []
+                )
+
+            else
+                refused ("fetch from " ++ host)
+
+        Respond id response ->
+            if Dict.get id state.waiting == Just (ForRequest name) then
+                ( settled id (emit (Driver.WebResponse id response) progress), [] )
+
+            else
+                ( progress, [] )
+
+        Tell other value ->
+            if List.member (Talk other) grants then
+                ( progress, [ Give other (Told name value) ] )
+
+            else
+                refused ("talk to " ++ other)
+
+        Print words ->
+            needs Console "print" (\_ -> emit (Driver.Print (name ++ ": " ++ words)) progress)
+
+        SendPacket to bytes ->
+            needs PeerLink "reach peers" (\_ -> emit (Driver.SendBytes to bytes) progress)
+
+        Perform command ->
+            if List.member Admin grants then
+                case perform event command progress of
+                    Ok ( done, next ) ->
+                        ( emit (Driver.Print done) next, [] )
+
+                    Err why ->
+                        ( emit (Driver.Print why) progress, [] )
+
+            else
+                refused "give commands"
+
+
+{-| The host in a web address, without any port. -}
+hostOf : String -> String
+hostOf url =
+    let
+        afterScheme =
+            case String.split "://" url of
+                _ :: rest ->
+                    String.join "://" rest
+
+                [] ->
+                    ""
+
+        upTo mark words =
+            Maybe.withDefault "" (List.head (String.split mark words))
+
+        host =
+            afterScheme |> upTo "/" |> upTo "?" |> upTo "#"
+    in
+    -- A name before an @ is not the host, so never mistake it for one.
+    if String.contains "@" host || String.contains "\\" host then
+        "an unclear address"
+
+    else
+        upTo ":" host
+
+
+
+-- WEB REQUESTS AND SOCKETS
+
+
+webRequest : Event -> Int -> Request -> Progress -> Progress
+webRequest event id request progress =
+    let
+        state =
+            progress.state
+
+        path =
+            Maybe.withDefault "" (List.head (String.split "?" request.url))
+
+        missing =
+            emit (Driver.WebResponse id Http.notFound) progress
+    in
+    case String.split "/" path of
+        "" :: "apps" :: name :: _ ->
+            case Dict.get name state.apps of
+                Just app ->
+                    if List.member WebServe app.grants then
+                        work event [ Give name (Web id request) ] { progress | state = { state | waiting = Dict.insert id (ForRequest name) state.waiting } }
+
+                    else
+                        missing
+
+                Nothing ->
+                    missing
+
+        _ ->
+            missing
+
+
+appList : State -> Value
+appList state =
+    VRecord [ ( "apps", VList (List.map VText (Dict.keys state.apps)) ) ]
+
+
+{-| Messages from the browser: `{ "open": app }` to watch an app, and a click or
+input as `{ "app", "version", "handler", "value" }`.
+-}
+socketMessage : Event -> Int -> Value -> Progress -> Progress
+socketMessage event id value progress =
+    let
+        state =
+            progress.state
+
+        get name =
+            Value.field name value
+    in
+    case ( get "open", get "app" ) of
+        ( Just (VText name), _ ) ->
+            let
+                watching =
+                    { progress | state = { state | sockets = Dict.insert id name state.sockets } }
+            in
+            case Dict.get name state.apps of
+                Just app ->
+                    sendScreen [ id ] name app [] watching
+
+                Nothing ->
+                    progress
+
+        ( _, Just (VText name) ) ->
+            case ( Dict.get name state.apps, get "version", ( get "handler", get "value" ) ) of
+                ( Just app, Just (VInt version), ( Just (VInt handler), Just (VText words) ) ) ->
+                    if version == app.version then
+                        work event [ Click name handler words ] progress
+
+                    else
+                        sendScreen [ id ] name app [ ( "stale", VVariant "True" [] ) ] progress
+
+                _ ->
+                    progress
+
+        _ ->
+            progress
+
+
+{-| Send every app that ran to the sockets watching it. -}
+showChanges : Progress -> Progress
+showChanges progress =
+    let
+        show name so =
+            let
+                watchers =
+                    Dict.toList so.state.sockets
+                        |> List.filter (\( _, watched ) -> watched == name)
+                        |> List.map Tuple.first
+            in
+            case ( watchers, Dict.get name so.state.apps ) of
+                ( _ :: _, Just app ) ->
+                    sendScreen watchers name app (noticesFor name) so
+
+                _ ->
+                    so
+
+        noticesFor name =
+            case List.filter (\( app, _ ) -> app == name) progress.notices of
+                [] ->
+                    []
+
+                some ->
+                    [ ( "notices", VList (List.map (\( _, words ) -> VText words) (List.reverse some)) ) ]
+    in
+    List.foldl show progress (Set.toList progress.touched)
+
+
+{-| A screen that fails to draw is shown as an error, so the app can still be
+upgraded or removed.
+-}
+sendScreen : List Int -> Name -> Installed -> List ( String, Value ) -> Progress -> Progress
+sendScreen watchers name app extra progress =
+    let
+        draw _ =
+            case app.running of
+                Running running ->
+                    running.screen ()
+
+        screen =
+            case Core.attempt (progress.state.budget // 50) draw of
+                Ok drawn ->
+                    drawn
+
+                Err reason ->
+                    VText ("The screen of " ++ name ++ " " ++ failure reason ++ ".")
+
+        message =
+            VRecord ([ ( "app", VText name ), ( "version", VInt app.version ), ( "view", screen ) ] ++ extra)
+    in
+    List.foldl (\id so -> emit (Driver.SocketSend id message) so) progress watchers
+
+
+
+-- COMMANDS
+
+
+{-| Each command happens fully or not at all. -}
+perform : Event -> Command -> Progress -> Result String ( String, Progress )
+perform event command progress =
+    let
+        state =
+            progress.state
+
+        listed next =
+            List.foldl (\id so -> emit (Driver.SocketSend id (appList so.state)) so) next (Dict.keys next.state.sockets)
+    in
+    case command of
+        Install name box grants ->
+            if Dict.member name state.apps then
+                Err (name ++ " is already installed. Use upgrade.")
+
+            else if name == "" || String.contains "/" name then
+                Err "That is not a name an app can have."
+
+            else
+                case App.open "app" "app 1" (Box.get box) of
+                    Nothing ->
+                        Err "This package does not hold an app."
+
+                    Just app ->
+                        let
+                            installed =
+                                { running = App.run (anyApp app) app.init
+                                , grants = grants
+                                , package = box
+                                , failures = 0
+                                , version = 1
+                                }
+                        in
+                        Ok
+                            ( "Installed " ++ name ++ "."
+                            , { progress | state = { state | apps = Dict.insert name installed state.apps, removed = Dict.remove name state.removed } }
+                                |> work event [ Give name Started ]
+                                |> listed
+                            )
+
+        Upgrade name box ->
+            case Dict.get name state.apps of
+                Nothing ->
+                    Err (name ++ " is not installed.")
+
+                Just old ->
+                    saveApp state.budget name old
+                        |> Result.andThen (\saved -> loadApp state.budget { saved | package = box })
+                        |> Result.map
+                            (\new ->
+                                ( "Upgraded " ++ name ++ "."
+                                , { progress
+                                    | state = { state | apps = Dict.insert name { new | version = old.version + 1 } state.apps }
+                                    , touched = Set.insert name progress.touched
+                                  }
+                                )
+                            )
+
+        Remove name ->
+            case Dict.get name state.apps of
+                Nothing ->
+                    Err (name ++ " is not installed.")
+
+                Just old ->
+                    saveApp state.budget name old
+                        |> Result.map
+                            (\saved ->
+                                let
+                                    ( gone, kept ) =
+                                        List.partition (\( _, alarm ) -> alarm.app == name) (Dict.toList state.timers)
+
+                                    others waiting =
+                                        case waiting of
+                                            ForFetch app _ ->
+                                                app /= name
+
+                                            ForRequest app ->
+                                                app /= name
+                                in
+                                ( "Removed " ++ name ++ ". Its last saved value is kept."
+                                , listed
+                                    { progress
+                                        | state =
+                                            { state
+                                                | apps = Dict.remove name state.apps
+                                                , timers = Dict.fromList kept
+                                                , waiting = Dict.filter (\_ w -> others w) state.waiting
+                                                , removed = Dict.insert name saved.model state.removed
+                                            }
+                                        , effects = List.map (\( id, _ ) -> Driver.CancelTimer id) gone ++ progress.effects
+                                    }
+                                )
+                            )
+
+        SetBudget budget ->
+            if budget < 1000000 then
+                Err "The budget must be at least 1000000, or the kernel could not run."
+
+            else
+                Ok ( "The budget is now " ++ String.fromInt budget ++ ".", { progress | state = { state | budget = budget } } )
+
+        ReplaceKernel _ ->
+            Err "Only the command line can replace the kernel."
+
+
+{-| Packages lose the types of their apps, so give every one the same. Nothing but
+the app's own functions ever looks inside its model.
+-}
+anyApp : App Unknown Unknown -> App Unknown Unknown
+anyApp app =
+    app
+
+
+saveApp : Int -> Name -> Installed -> Result String SavedApp
+saveApp budget name app =
+    let
+        save _ =
+            case app.running of
+                Running running ->
+                    running.save ()
+    in
+    Core.attempt (budget // 4) save
+        |> Result.mapError (\reason -> name ++ " " ++ failure reason ++ " while saving. Nothing was changed.")
+        |> Result.map
+            (\model ->
+                { name = name
+                , package = app.package
+                , grants = app.grants
+                , failures = app.failures
+                , version = app.version
+                , model = model
+                }
+            )
+
+
+loadApp : Int -> SavedApp -> Result String Installed
+loadApp budget saved =
+    let
+        load app =
+            Core.attempt (budget // 4) (\_ -> app.codec.decode saved.model)
+                |> Result.mapError (\reason -> saved.name ++ " " ++ failure reason ++ " while loading. Nothing was changed.")
+                |> Result.andThen identity
+                |> Result.mapError (\why -> "The new version of " ++ saved.name ++ " cannot read the saved data: " ++ why ++ ". Nothing was changed.")
+                |> Result.map
+                    (\model ->
+                        { running = App.run (anyApp app) model
+                        , grants = saved.grants
+                        , package = saved.package
+                        , failures = saved.failures
+                        , version = saved.version
+                        }
+                    )
+    in
+    App.open "app" "app 1" (Box.get saved.package)
+        |> Result.fromMaybe "This package does not hold an app."
+        |> Result.andThen load
+
+
+replaceKernel : State -> Int -> Box Package -> ( Machine, List Driver.Effect )
+replaceKernel state id box =
+    let
+        saved apps =
+            { apps = apps
+            , timers = Dict.toList state.timers
+            , waiting = Dict.toList state.waiting
+            , sockets = Dict.toList state.sockets
+            , removed = Dict.toList state.removed
+            , nextId = state.nextId
+            , budget = state.budget
+            }
+
+        share =
+            state.budget // (1 + Dict.size state.apps)
+
+        next _ =
+            case App.open "kernel" "kernel 1" (Box.get box) of
+                Nothing ->
+                    Err "This package does not hold a kernel."
+
+                Just new ->
+                    Dict.toList state.apps
+                        |> List.map (\( name, app ) -> saveApp share name app)
+                        |> Result.combine
+                        |> Result.andThen (\apps -> (asKernel new).restore (saved apps))
+    in
+    case Core.attempt (state.budget - state.budget // 20) next of
+        Ok (Ok new) ->
+            ( new, [ Driver.CommandDone id (Ok "Replaced the kernel.") ] )
+
+        Ok (Err why) ->
+            ( machine state, [ Driver.CommandDone id (Err why) ] )
+
+        Err reason ->
+            ( machine state, [ Driver.CommandDone id (Err ("The new kernel " ++ failure reason ++ ". Nothing was changed.")) ] )
+
+
+{-| Pin down the type of a kernel taken from a package. -}
+asKernel : Kernel -> Kernel
+asKernel new =
+    new
+
+
+restore : Saved -> Result String Machine
+restore saved =
+    let
+        share =
+            saved.budget // (1 + List.length saved.apps)
+    in
+    saved.apps
+        |> List.map (\app -> Result.map (Tuple.pair app.name) (loadApp share app))
+        |> Result.combine
+        |> Result.map
+            (\apps ->
+                machine
+                    { apps = Dict.fromList apps
+                    , timers = Dict.fromList saved.timers
+                    , waiting = Dict.fromList saved.waiting
+                    , sockets = Dict.fromList saved.sockets
+                    , removed = Dict.fromList saved.removed
+                    , nextId = saved.nextId
+                    , budget = saved.budget
+                    }
+            )

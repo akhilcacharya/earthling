@@ -1,0 +1,51 @@
+module Driver exposing (Effect(..), Event, EventBody(..), Machine(..))
+
+{-| The contract between the machine and the runtime, version 1. The runtime
+builds events and reads effects by the order of the variants here, and of the
+names of the fields, so a change to either makes a new version.
+-}
+
+
+{-| Everything the runtime knows: a step from an event to the next machine. -}
+type Machine
+    = Machine
+        { step : Event -> ( Machine, List Effect )
+        , budget : Int
+        }
+
+
+type alias Event =
+    { number : Int
+    , time : Time
+    , random : Bytes
+    , body : EventBody
+    }
+
+
+type EventBody
+    = Created (Box Package)
+    | Booted
+    | TimerFired Int
+    | WebRequest Int Request
+    | SocketOpened Int
+    | SocketMessage Int Value
+    | SocketClosed Int
+    | FetchDone Int (Result FetchError Response)
+    | PeerBytes String Bytes
+    | ConsoleLine String
+    | Commanded Int Command
+
+
+{-| The numbers are ids. Those of timers and fetches are picked by the machine and
+come back with the reply; the others came with an event.
+-}
+type Effect
+    = SetTimer Int Time
+    | CancelTimer Int
+    | WebResponse Int Response
+    | SocketSend Int Value
+    | SocketClose Int
+    | Fetch Int Request
+    | SendBytes String Bytes
+    | Print String
+    | CommandDone Int (Result String String)

@@ -1,0 +1,94 @@
+module Notes exposing (app)
+
+{-| The example app from the spec. -}
+
+
+type alias Note =
+    { id : Int, text : String, at : Time }
+
+
+type alias Model =
+    { notes : List Note, draft : String, nextId : Int }
+
+
+type Msg
+    = DraftChanged String
+    | SaveClicked
+    | DeleteClicked Int
+
+
+app : App Model Msg
+app =
+    { init = { notes = [], draft = "", nextId = 1 }
+    , incoming = always Nothing
+    , update = update
+    , view = view
+    , codec = codec
+    }
+
+
+update : Context -> Msg -> Model -> ( Model, List Effect )
+update context msg model =
+    case msg of
+        DraftChanged text ->
+            ( { model | draft = text }, [] )
+
+        SaveClicked ->
+            let
+                note =
+                    { id = model.nextId, text = model.draft, at = context.time }
+            in
+            ( { model
+                | notes = note :: model.notes
+                , draft = ""
+                , nextId = model.nextId + 1
+              }
+            , []
+            )
+
+        DeleteClicked id ->
+            ( { model | notes = List.filter (isNot id) model.notes }, [] )
+
+
+isNot : Int -> Note -> Bool
+isNot id note =
+    note.id /= id
+
+
+view : Model -> Html Msg
+view model =
+    Html.div []
+        [ Html.h1 [] [ Html.text "Notes" ]
+        , Html.section [ Html.class "sign" ]
+            [ Html.input [ Html.placeholder "A new note", Html.value model.draft, Html.onInput DraftChanged ] []
+            , Html.button [ Html.class "main", Html.onClick SaveClicked ] [ Html.text "Save" ]
+            ]
+        , Html.ul [ Html.class "entries" ] (List.map viewNote model.notes)
+        ]
+
+
+viewNote : Note -> Html Msg
+viewNote note =
+    Html.li []
+        [ Html.span [ Html.class "said" ] [ Html.text note.text ]
+        , Html.small [] [ Html.text (Time.toText note.at) ]
+        , Html.button [ Html.onClick (DeleteClicked note.id) ] [ Html.text "Delete" ]
+        ]
+
+
+codec : Codec Model
+codec =
+    Codec.record Model
+        |> Codec.field "notes" .notes (Codec.list noteCodec)
+        |> Codec.field "draft" .draft Codec.string
+        |> Codec.field "nextId" .nextId Codec.int
+        |> Codec.done
+
+
+noteCodec : Codec Note
+noteCodec =
+    Codec.record Note
+        |> Codec.field "id" .id Codec.int
+        |> Codec.field "text" .text Codec.string
+        |> Codec.field "at" .at Codec.int
+        |> Codec.done

@@ -1,0 +1,340 @@
+module Html exposing (Attribute, Html, a, attribute, button, class, code, div, em, footer, form, h1, h2, h3, handler, header, href, input, label, li, map, none, node, onClick, onInput, p, placeholder, section, small, span, strong, table, td, text, textarea, th, title, tr, type_, ul, value, toValue)
+
+{-| Screens, as plain data. -}
+
+
+type Html msg
+    = Text String
+    | Node String (List (Attribute msg)) (List (Html msg))
+
+
+type Attribute msg
+    = Attribute String String
+    | OnClick msg
+    | OnInput (String -> msg)
+
+
+text : String -> Html msg
+text words =
+    Text words
+
+
+none : Html msg
+none =
+    Text ""
+
+
+node : String -> List (Attribute msg) -> List (Html msg) -> Html msg
+node tag attributes children =
+    Node tag attributes children
+
+
+a : List (Attribute msg) -> List (Html msg) -> Html msg
+a =
+    Node "a"
+
+
+button : List (Attribute msg) -> List (Html msg) -> Html msg
+button =
+    Node "button"
+
+
+code : List (Attribute msg) -> List (Html msg) -> Html msg
+code =
+    Node "code"
+
+
+div : List (Attribute msg) -> List (Html msg) -> Html msg
+div =
+    Node "div"
+
+
+em : List (Attribute msg) -> List (Html msg) -> Html msg
+em =
+    Node "em"
+
+
+footer : List (Attribute msg) -> List (Html msg) -> Html msg
+footer =
+    Node "footer"
+
+
+form : List (Attribute msg) -> List (Html msg) -> Html msg
+form =
+    Node "form"
+
+
+h1 : List (Attribute msg) -> List (Html msg) -> Html msg
+h1 =
+    Node "h1"
+
+
+h2 : List (Attribute msg) -> List (Html msg) -> Html msg
+h2 =
+    Node "h2"
+
+
+h3 : List (Attribute msg) -> List (Html msg) -> Html msg
+h3 =
+    Node "h3"
+
+
+header : List (Attribute msg) -> List (Html msg) -> Html msg
+header =
+    Node "header"
+
+
+input : List (Attribute msg) -> List (Html msg) -> Html msg
+input =
+    Node "input"
+
+
+label : List (Attribute msg) -> List (Html msg) -> Html msg
+label =
+    Node "label"
+
+
+li : List (Attribute msg) -> List (Html msg) -> Html msg
+li =
+    Node "li"
+
+
+p : List (Attribute msg) -> List (Html msg) -> Html msg
+p =
+    Node "p"
+
+
+section : List (Attribute msg) -> List (Html msg) -> Html msg
+section =
+    Node "section"
+
+
+small : List (Attribute msg) -> List (Html msg) -> Html msg
+small =
+    Node "small"
+
+
+span : List (Attribute msg) -> List (Html msg) -> Html msg
+span =
+    Node "span"
+
+
+strong : List (Attribute msg) -> List (Html msg) -> Html msg
+strong =
+    Node "strong"
+
+
+table : List (Attribute msg) -> List (Html msg) -> Html msg
+table =
+    Node "table"
+
+
+td : List (Attribute msg) -> List (Html msg) -> Html msg
+td =
+    Node "td"
+
+
+textarea : List (Attribute msg) -> List (Html msg) -> Html msg
+textarea =
+    Node "textarea"
+
+
+th : List (Attribute msg) -> List (Html msg) -> Html msg
+th =
+    Node "th"
+
+
+tr : List (Attribute msg) -> List (Html msg) -> Html msg
+tr =
+    Node "tr"
+
+
+ul : List (Attribute msg) -> List (Html msg) -> Html msg
+ul =
+    Node "ul"
+
+
+attribute : String -> String -> Attribute msg
+attribute =
+    Attribute
+
+
+class : String -> Attribute msg
+class =
+    Attribute "class"
+
+
+href : String -> Attribute msg
+href =
+    Attribute "href"
+
+
+placeholder : String -> Attribute msg
+placeholder =
+    Attribute "placeholder"
+
+
+title : String -> Attribute msg
+title =
+    Attribute "title"
+
+
+type_ : String -> Attribute msg
+type_ =
+    Attribute "type"
+
+
+value : String -> Attribute msg
+value =
+    Attribute "value"
+
+
+onClick : msg -> Attribute msg
+onClick =
+    OnClick
+
+
+onInput : (String -> msg) -> Attribute msg
+onInput =
+    OnInput
+
+
+map : (x -> y) -> Html x -> Html y
+map f html =
+    let
+        change one =
+            case one of
+                Attribute name words ->
+                    Attribute name words
+
+                OnClick msg ->
+                    OnClick (f msg)
+
+                OnInput make ->
+                    OnInput (\words -> f (make words))
+    in
+    case html of
+        Text words ->
+            Text words
+
+        Node tag attributes children ->
+            Node tag (List.map change attributes) (List.map (map f) children)
+
+
+{-| A screen for the browser, with its handlers numbered in the order they come. -}
+toValue : Html msg -> Value
+toValue html =
+    Tuple.first (number html 0)
+
+
+number : Html msg -> Int -> ( Value, Int )
+number html next =
+    case html of
+        Text words ->
+            ( VText words, next )
+
+        Node tag attributes children ->
+            let
+                sort left n plain handlers =
+                    case left of
+                        [] ->
+                            ( List.reverse plain, List.reverse handlers, n )
+
+                        (Attribute name words) :: rest ->
+                            sort rest n (( name, VText words ) :: plain) handlers
+
+                        (OnClick _) :: rest ->
+                            sort rest (n + 1) plain (( "click", VInt n ) :: handlers)
+
+                        (OnInput _) :: rest ->
+                            sort rest (n + 1) plain (( "input", VInt n ) :: handlers)
+
+                each left n done =
+                    case left of
+                        [] ->
+                            ( List.reverse done, n )
+
+                        child :: rest ->
+                            let
+                                ( shown, after ) =
+                                    number child n
+                            in
+                            each rest after (shown :: done)
+
+                ( attrs, on, afterOwn ) =
+                    sort attributes next [] []
+
+                ( inside, end ) =
+                    each children afterOwn []
+            in
+            ( VRecord
+                [ ( "tag", VText tag )
+                , ( "attrs", VRecord attrs )
+                , ( "on", VRecord on )
+                , ( "children", VList inside )
+                ]
+            , end
+            )
+
+
+{-| The message for the handler with a number, given what was typed. -}
+handler : Int -> Html msg -> Maybe (String -> msg)
+handler wanted html =
+    case seek wanted html of
+        Ok make ->
+            Just make
+
+        Err _ ->
+            Nothing
+
+
+{-| Err has how many handlers are still to be passed. -}
+seek : Int -> Html msg -> Result Int (String -> msg)
+seek left html =
+    case html of
+        Text _ ->
+            Err left
+
+        Node _ attributes children ->
+            let
+                own list n =
+                    case list of
+                        [] ->
+                            Err n
+
+                        (Attribute _ _) :: rest ->
+                            own rest n
+
+                        (OnClick msg) :: rest ->
+                            if n == 0 then
+                                Ok (always msg)
+
+                            else
+                                own rest (n - 1)
+
+                        (OnInput make) :: rest ->
+                            if n == 0 then
+                                Ok make
+
+                            else
+                                own rest (n - 1)
+
+                each list n =
+                    case list of
+                        [] ->
+                            Err n
+
+                        child :: rest ->
+                            case seek n child of
+                                Ok make ->
+                                    Ok make
+
+                                Err fewer ->
+                                    each rest fewer
+            in
+            case own attributes left of
+                Ok make ->
+                    Ok make
+
+                Err fewer ->
+                    each children fewer

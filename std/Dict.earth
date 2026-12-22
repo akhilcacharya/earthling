@@ -1,0 +1,256 @@
+module Dict exposing (Dict, empty, filter, foldl, foldr, fromList, get, insert, isEmpty, keys, map, member, remove, singleton, size, toList, union, update, values)
+
+{-| Values looked up by key, kept in a balanced search tree. -}
+
+
+{-| Each node has the height of its tree, a key, its value and two halves. -}
+type Dict k v
+    = Empty
+    | Node Int k v (Dict k v) (Dict k v)
+
+
+empty : Dict k v
+empty =
+    Empty
+
+
+singleton : comparable -> v -> Dict comparable v
+singleton key value =
+    Node 1 key value Empty Empty
+
+
+isEmpty : Dict k v -> Bool
+isEmpty dict =
+    case dict of
+        Empty ->
+            True
+
+        _ ->
+            False
+
+
+size : Dict k v -> Int
+size dict =
+    foldl (\_ _ n -> n + 1) 0 dict
+
+
+get : comparable -> Dict comparable v -> Maybe v
+get key dict =
+    case dict of
+        Empty ->
+            Nothing
+
+        Node _ k v low high ->
+            case compare key k of
+                LT ->
+                    get key low
+
+                EQ ->
+                    Just v
+
+                GT ->
+                    get key high
+
+
+member : comparable -> Dict comparable v -> Bool
+member key dict =
+    case get key dict of
+        Just _ ->
+            True
+
+        Nothing ->
+            False
+
+
+height : Dict k v -> Int
+height dict =
+    case dict of
+        Empty ->
+            0
+
+        Node h _ _ _ _ ->
+            h
+
+
+node : k -> v -> Dict k v -> Dict k v -> Dict k v
+node k v low high =
+    Node (1 + max (height low) (height high)) k v low high
+
+
+{-| Make a node whose halves may differ in height by two. -}
+balance : k -> v -> Dict k v -> Dict k v -> Dict k v
+balance k v low high =
+    let
+        lean =
+            height low - height high
+    in
+    if lean > 1 then
+        case low of
+            Node _ lk lv ll lh ->
+                if height ll >= height lh then
+                    node lk lv ll (node k v lh high)
+
+                else
+                    case lh of
+                        Node _ mk mv ml mh ->
+                            node mk mv (node lk lv ll ml) (node k v mh high)
+
+                        Empty ->
+                            node k v low high
+
+            Empty ->
+                node k v low high
+
+    else if lean < -1 then
+        case high of
+            Node _ hk hv hl hh ->
+                if height hh >= height hl then
+                    node hk hv (node k v low hl) hh
+
+                else
+                    case hl of
+                        Node _ mk mv ml mh ->
+                            node mk mv (node k v low ml) (node hk hv mh hh)
+
+                        Empty ->
+                            node k v low high
+
+            Empty ->
+                node k v low high
+
+    else
+        node k v low high
+
+
+insert : comparable -> v -> Dict comparable v -> Dict comparable v
+insert key value dict =
+    case dict of
+        Empty ->
+            singleton key value
+
+        Node h k v low high ->
+            case compare key k of
+                LT ->
+                    balance k v (insert key value low) high
+
+                EQ ->
+                    Node h key value low high
+
+                GT ->
+                    balance k v low (insert key value high)
+
+
+remove : comparable -> Dict comparable v -> Dict comparable v
+remove key dict =
+    case dict of
+        Empty ->
+            Empty
+
+        Node _ k v low high ->
+            case compare key k of
+                LT ->
+                    balance k v (remove key low) high
+
+                GT ->
+                    balance k v low (remove key high)
+
+                EQ ->
+                    case smallest high of
+                        Nothing ->
+                            low
+
+                        Just ( nextKey, nextValue ) ->
+                            balance nextKey nextValue low (remove nextKey high)
+
+
+smallest : Dict k v -> Maybe ( k, v )
+smallest dict =
+    case dict of
+        Empty ->
+            Nothing
+
+        Node _ k v Empty _ ->
+            Just ( k, v )
+
+        Node _ _ _ low _ ->
+            smallest low
+
+
+update : comparable -> (Maybe v -> Maybe v) -> Dict comparable v -> Dict comparable v
+update key change dict =
+    case change (get key dict) of
+        Just value ->
+            insert key value dict
+
+        Nothing ->
+            remove key dict
+
+
+foldl : (k -> v -> b -> b) -> b -> Dict k v -> b
+foldl f start dict =
+    case dict of
+        Empty ->
+            start
+
+        Node _ k v low high ->
+            foldl f (f k v (foldl f start low)) high
+
+
+foldr : (k -> v -> b -> b) -> b -> Dict k v -> b
+foldr f start dict =
+    case dict of
+        Empty ->
+            start
+
+        Node _ k v low high ->
+            foldr f (f k v (foldr f start high)) low
+
+
+map : (k -> a -> b) -> Dict k a -> Dict k b
+map f dict =
+    case dict of
+        Empty ->
+            Empty
+
+        Node h k v low high ->
+            Node h k (f k v) (map f low) (map f high)
+
+
+filter : (comparable -> v -> Bool) -> Dict comparable v -> Dict comparable v
+filter keep dict =
+    foldl
+        (\k v done ->
+            if keep k v then
+                insert k v done
+
+            else
+                done
+        )
+        Empty
+        dict
+
+
+{-| Both together. Where a key is in both, the first wins. -}
+union : Dict comparable v -> Dict comparable v -> Dict comparable v
+union one two =
+    foldl insert two one
+
+
+keys : Dict k v -> List k
+keys dict =
+    foldr (\k _ done -> k :: done) [] dict
+
+
+values : Dict k v -> List v
+values dict =
+    foldr (\_ v done -> v :: done) [] dict
+
+
+toList : Dict k v -> List ( k, v )
+toList dict =
+    foldr (\k v done -> ( k, v ) :: done) [] dict
+
+
+fromList : List ( comparable, v ) -> Dict comparable v
+fromList list =
+    List.foldl (\( k, v ) done -> insert k v done) Empty list

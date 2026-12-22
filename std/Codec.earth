@@ -1,0 +1,242 @@
+module Codec exposing (Builder, Codec, bigDict, bool, bytes, dict, done, field, fieldOr, int, list, map, maybe, oneOf, pair, record, string, value)
+
+{-| One description of a type that both saves and loads it. -}
+
+
+type alias Codec a =
+    { encode : a -> Value
+    , decode : Value -> Result String a
+    }
+
+
+value : Codec Value
+value =
+    { encode = identity, decode = Ok }
+
+
+int : Codec Int
+int =
+    { encode = VInt
+    , decode =
+        \v ->
+            case v of
+                VInt n ->
+                    Ok n
+
+                _ ->
+                    Err "expected a number"
+    }
+
+
+string : Codec String
+string =
+    { encode = VText
+    , decode =
+        \v ->
+            case v of
+                VText text ->
+                    Ok text
+
+                _ ->
+                    Err "expected text"
+    }
+
+
+bytes : Codec Bytes
+bytes =
+    { encode = VBytes
+    , decode =
+        \v ->
+            case v of
+                VBytes raw ->
+                    Ok raw
+
+                _ ->
+                    Err "expected bytes"
+    }
+
+
+bool : Codec Bool
+bool =
+    { encode =
+        \b ->
+            if b then
+                VVariant "True" []
+
+            else
+                VVariant "False" []
+    , decode =
+        \v ->
+            case v of
+                VVariant "True" [] ->
+                    Ok True
+
+                VVariant "False" [] ->
+                    Ok False
+
+                _ ->
+                    Err "expected True or False"
+    }
+
+
+maybe : Codec a -> Codec (Maybe a)
+maybe inner =
+    { encode =
+        \m ->
+            case m of
+                Just x ->
+                    VVariant "Just" [ inner.encode x ]
+
+                Nothing ->
+                    VVariant "Nothing" []
+    , decode =
+        \v ->
+            case v of
+                VVariant "Just" [ x ] ->
+                    Result.map Just (inner.decode x)
+
+                VVariant "Nothing" [] ->
+                    Ok Nothing
+
+                _ ->
+                    Err "expected Just or Nothing"
+    }
+
+
+list : Codec a -> Codec (List a)
+list inner =
+    { encode = \items -> VList (List.map inner.encode items)
+    , decode =
+        \v ->
+            case v of
+                VList items ->
+                    Result.combine (List.map inner.decode items)
+
+                _ ->
+                    Err "expected a list"
+    }
+
+
+pair : Codec a -> Codec b -> Codec ( a, b )
+pair one two =
+    { encode = \( a, b ) -> VList [ one.encode a, two.encode b ]
+    , decode =
+        \v ->
+            case v of
+                VList [ a, b ] ->
+                    Result.map2 Tuple.pair (one.decode a) (two.decode b)
+
+                _ ->
+                    Err "expected a pair"
+    }
+
+
+dict : Codec comparable -> Codec v -> Codec (Dict comparable v)
+dict key item =
+    map Dict.fromList Dict.toList (list (pair key item))
+
+
+bigDict : Codec comparable -> Codec v -> Codec (BigDict comparable v)
+bigDict key item =
+    map BigDict.fromList BigDict.toList (list (pair key item))
+
+
+{-| Use a codec for a different type, given how to turn each into the other. -}
+map : (a -> b) -> (b -> a) -> Codec a -> Codec b
+map to from inner =
+    { encode = \b -> inner.encode (from b)
+    , decode = \v -> Result.map to (inner.decode v)
+    }
+
+
+{-| Save with the first codec. Load with the first that works. -}
+oneOf : List (Codec a) -> Codec a
+oneOf codecs =
+    let
+        try v left =
+            case left of
+                [] ->
+                    Err "no codec fits"
+
+                [ only ] ->
+                    only.decode v
+
+                first :: rest ->
+                    case first.decode v of
+                        Ok a ->
+                            Ok a
+
+                        Err _ ->
+                            try v rest
+    in
+    { encode =
+        \a ->
+            case codecs of
+                [] ->
+                    halt "oneOf needs a codec"
+
+                first :: _ ->
+                    first.encode a
+    , decode = \v -> try v codecs
+    }
+
+
+{-| A codec for a record, part way through. -}
+type alias Builder record make =
+    { fields : record -> List ( String, Value )
+    , build : Value -> Result String make
+    }
+
+
+record : make -> Builder record make
+record make =
+    { fields = \_ -> [], build = \_ -> Ok make }
+
+
+field : String -> (record -> a) -> Codec a -> Builder record (a -> make) -> Builder record make
+field name read inner builder =
+    withField name read inner (Err ("missing field " ++ name)) builder
+
+
+{-| A field that older saved values may not have. -}
+fieldOr : String -> (record -> a) -> Codec a -> a -> Builder record (a -> make) -> Builder record make
+fieldOr name read inner default builder =
+    withField name read inner (Ok default) builder
+
+
+withField : String -> (record -> a) -> Codec a -> Result String a -> Builder record (a -> make) -> Builder record make
+withField name read inner missing builder =
+    { fields = \r -> ( name, inner.encode (read r) ) :: builder.fields r
+    , build =
+        \v ->
+            case builder.build v of
+                Err why ->
+                    Err why
+
+                Ok make ->
+                    case Value.field name v of
+                        Just saved ->
+                            case inner.decode saved of
+                                Ok a ->
+                                    Ok (make a)
+
+                                Err why ->
+                                    Err (name ++ ": " ++ why)
+
+                        Nothing ->
+                            Result.map make missing
+    }
+
+
+done : Builder record record -> Codec record
+done builder =
+    { encode = \r -> VRecord (List.reverse (builder.fields r))
+    , decode =
+        \v ->
+            case v of
+                VRecord _ ->
+                    builder.build v
+
+                _ ->
+                    Err "expected a record"
+    }
