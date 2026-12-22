@@ -39,7 +39,7 @@ app =
     , incoming = incoming
     , update = update
     , view = view
-    , codec = codec
+    , codec = Codec.auto
     }
 
 
@@ -170,23 +170,6 @@ viewEntry entry =
         ]
 
 
-codec : Codec Model
-codec =
-    Codec.record Model
-        |> Codec.field "entries" .entries (Codec.bigDict Codec.bytes entryCodec)
-        |> Codec.field "recent" .recent (Codec.list entryCodec)
-        |> Codec.field "count" .count Codec.int
-        |> Codec.field "name" .name Codec.string
-        |> Codec.field "text" .text Codec.string
-        |> Codec.field "banner" .banner Codec.string
-        |> Codec.done
-
-
 entryCodec : Codec Entry
 entryCodec =
-    Codec.record Entry
-        |> Codec.field "id" .id Codec.bytes
-        |> Codec.field "name" .name Codec.string
-        |> Codec.field "text" .text Codec.string
-        |> Codec.field "at" .at Codec.int
-        |> Codec.done
+    Codec.auto

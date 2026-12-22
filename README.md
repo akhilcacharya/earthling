@@ -75,8 +75,9 @@ bin/earthling install mynode apps/Give.earth --grant GiveApps --grant "Talk netw
 It sends the source of an app to a peer. There, "Look at it" puts it on a screen called
 "new app", which belongs to the kernel and not to any app. It says what the app asks
 for, shows its source, and lets you cross out what it may not do. The node builds the
-app itself, so what runs is what you could read. Nobody can give an app that has control
-of a node, such as the network app, or one made of several files.
+app itself, so what runs is what you could read. An app made of several files goes as a
+whole. Nobody can give an app that has control of a node, such as the network app, or
+one with more than 40 kB of source.
 
 To allow later what you crossed out, have the same app sent again.
 

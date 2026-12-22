@@ -212,18 +212,4 @@ readChange counter value =
 
 codec : Codec History
 codec =
-    Codec.record History
-        |> Codec.field "first" .first Codec.bytes
-        |> Codec.field "changes" .changes (Codec.list changeCodec)
-        |> Codec.done
-
-
-changeCodec : Codec Change
-changeCodec =
-    Codec.record Change
-        |> Codec.field "counter" .counter Codec.int
-        |> Codec.field "key" .key Codec.bytes
-        |> Codec.field "recovery" .recovery Codec.bytes
-        |> Codec.field "byRecovery" .byRecovery Codec.bool
-        |> Codec.field "signature" .signature Codec.bytes
-        |> Codec.done
+    Codec.auto

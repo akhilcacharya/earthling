@@ -188,7 +188,7 @@ app =
     , incoming = incoming
     , update = update
     , view = view
-    , codec = codec
+    , codec = Codec.auto
     }
 
 
@@ -777,41 +777,49 @@ newPeer history sealKey address step =
         ( life, next ) =
             draw step
     in
-    ( { id = Keys.nameOf history
-      , called = ""
-      , says = ""
-      , history = history
-      , sealKey = sealKey
-      , disputed = False
-      , token = Bytes.empty
-      , address = address
-      , seenAt = ""
-      , relay = Bytes.empty
-      , route = Direct address
-      , mine = Bytes.left 16 life
-      , theirs = Bytes.empty
-      , told = 0
-      , knows = 0
-      , heardAbout = 0
-      , sentUpTo = 0
-      , sentTo = 0
-      , wentBack = -1
-      , outbox = []
-      , dropped = 0
-      , received = 0
-      , partial = []
-      , early = []
-      , inbox = []
-      , asking = False
-      , tries = 0
-      , nextTry = 0
-      , calls = []
-      , sessions = []
-      , calledAt = 0
-      , wokeAt = -1
-      }
+    ( { blank | id = Keys.nameOf history, history = history, sealKey = sealKey, route = Direct address, address = address, mine = Bytes.left 16 life }
     , next
     )
+
+
+{-| What every peer starts with. One that an older version saved gets its new fields
+from here.
+-}
+blank : Peer
+blank =
+    { id = Bytes.empty
+    , called = ""
+    , says = ""
+    , history = { first = Bytes.empty, changes = [] }
+    , sealKey = Bytes.empty
+    , disputed = False
+    , token = Bytes.empty
+    , address = ""
+    , seenAt = ""
+    , relay = Bytes.empty
+    , route = Direct ""
+    , mine = Bytes.empty
+    , theirs = Bytes.empty
+    , told = 0
+    , knows = 0
+    , heardAbout = 0
+    , sentUpTo = 0
+    , sentTo = 0
+    , wentBack = -1
+    , outbox = []
+    , dropped = 0
+    , received = 0
+    , partial = []
+    , early = []
+    , inbox = []
+    , asking = False
+    , tries = 0
+    , nextTry = 0
+    , calls = []
+    , sessions = []
+    , calledAt = 0
+    , wokeAt = -1
+    }
 
 
 
@@ -2493,70 +2501,9 @@ viewPeer model peer =
 -- CODECS
 
 
-codec : Codec Model
-codec =
-    Codec.record Model
-        |> Codec.field "secret" .secret Codec.bytes
-        |> Codec.field "history" .history Keys.codec
-        |> Codec.field "oldSeals" .oldSeals (Codec.list Codec.bytes)
-        |> Codec.field "about" .about Codec.int
-        |> Codec.field "name" .name Codec.string
-        |> Codec.field "address" .address Codec.string
-        |> Codec.field "relay" .relay Codec.bytes
-        |> Codec.field "relaying" .relaying Codec.bool
-        |> Codec.field "nameTyped" .nameTyped Codec.string
-        |> Codec.field "addressTyped" .addressTyped Codec.string
-        |> Codec.field "accepting" .accepting Codec.string
-        |> Codec.field "recovering" .recovering Codec.string
-        |> Codec.field "invitation" .invitation Codec.string
-        |> Codec.field "recovery" .recovery Codec.string
-        |> Codec.field "tokens" .tokens (Codec.list Codec.bytes)
-        |> Codec.field "peers" .peers (Codec.list peerCodec)
-        |> Codec.field "watchers" .watchers (Codec.list Codec.string)
-        |> Codec.field "timerAt" .timerAt Codec.int
-        |> Codec.field "keepAt" .keepAt Codec.int
-        |> Codec.field "keeps" .keeps Codec.int
-        |> Codec.field "removing" .removing Codec.bytes
-        |> Codec.field "problem" .problem Codec.string
-        |> Codec.done
-
-
 peerCodec : Codec Peer
 peerCodec =
-    Codec.record Peer
-        |> Codec.field "id" .id Codec.bytes
-        |> Codec.field "called" .called Codec.string
-        |> Codec.field "says" .says Codec.string
-        |> Codec.field "history" .history Keys.codec
-        |> Codec.field "sealKey" .sealKey Codec.bytes
-        |> Codec.field "disputed" .disputed Codec.bool
-        |> Codec.field "token" .token Codec.bytes
-        |> Codec.field "address" .address Codec.string
-        |> Codec.field "seenAt" .seenAt Codec.string
-        |> Codec.field "relay" .relay Codec.bytes
-        |> Codec.field "route" .route wayCodec
-        |> Codec.field "mine" .mine Codec.bytes
-        |> Codec.field "theirs" .theirs Codec.bytes
-        |> Codec.field "told" .told Codec.int
-        |> Codec.field "knows" .knows Codec.int
-        |> Codec.field "heardAbout" .heardAbout Codec.int
-        |> Codec.field "sentUpTo" .sentUpTo Codec.int
-        |> Codec.field "sentTo" .sentTo Codec.int
-        |> Codec.field "wentBack" .wentBack Codec.int
-        |> Codec.field "outbox" .outbox (Codec.list partCodec)
-        |> Codec.field "dropped" .dropped Codec.int
-        |> Codec.field "received" .received Codec.int
-        |> Codec.field "partial" .partial (Codec.list boxedBytes)
-        |> Codec.field "early" .early (Codec.list partCodec)
-        |> Codec.field "inbox" .inbox (Codec.list boxedBytes)
-        |> Codec.field "asking" .asking Codec.bool
-        |> Codec.field "tries" .tries Codec.int
-        |> Codec.field "nextTry" .nextTry Codec.int
-        |> Codec.field "calls" .calls (Codec.list callCodec)
-        |> Codec.field "sessions" .sessions (Codec.list sessionCodec)
-        |> Codec.fieldOr "calledAt" .calledAt Codec.int 0
-        |> Codec.fieldOr "wokeAt" .wokeAt Codec.int -1
-        |> Codec.done
+    Codec.autoFrom blank
 
 
 wayCodec : Codec Way
@@ -2578,65 +2525,3 @@ wayCodec =
                     ( False, id )
         )
         (Codec.pair Codec.bool Codec.bytes)
-
-
-partCodec : Codec Part
-partCodec =
-    Codec.record Part
-        |> Codec.field "number" .number Codec.int
-        |> Codec.field "kind" .kind Codec.int
-        |> Codec.field "bytes" .bytes boxedBytes
-        |> Codec.done
-
-
-boxedBytes : Codec (Box Bytes)
-boxedBytes =
-    Codec.map Box.put Box.get Codec.bytes
-
-
-callCodec : Codec Call
-callCodec =
-    Codec.record Call
-        |> Codec.field "id" .id Codec.bytes
-        |> Codec.field "started" .started startedCodec
-        |> Codec.done
-
-
-startedCodec : Codec Noise.Started
-startedCodec =
-    Codec.record Noise.Started
-        |> Codec.field "sym" .sym symCodec
-        |> Codec.field "ephemeral" .ephemeral Codec.bytes
-        |> Codec.done
-
-
-symCodec : Codec Noise.Sym
-symCodec =
-    Codec.record Noise.Sym
-        |> Codec.field "chain" .chain Codec.bytes
-        |> Codec.field "hash" .hash Codec.bytes
-        |> Codec.field "key" .key Codec.bytes
-        |> Codec.field "used" .used Codec.int
-        |> Codec.done
-
-
-sessionCodec : Codec Session
-sessionCodec =
-    Codec.record Session
-        |> Codec.field "id" .id Codec.bytes
-        |> Codec.field "keys" .keys keysCodec
-        |> Codec.field "proven" .proven Codec.bool
-        |> Codec.field "card" .card Codec.value
-        |> Codec.field "used" .used Codec.int
-        |> Codec.field "seen" .seen Codec.int
-        |> Codec.field "recent" .recent (Codec.list Codec.int)
-        |> Codec.field "since" .since Codec.int
-        |> Codec.done
-
-
-keysCodec : Codec Noise.Keys
-keysCodec =
-    Codec.record Noise.Keys
-        |> Codec.field "send" .send Codec.bytes
-        |> Codec.field "receive" .receive Codec.bytes
-        |> Codec.done

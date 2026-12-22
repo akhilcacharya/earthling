@@ -290,8 +290,10 @@ func TestMistakes(t *testing.T) {
 		{"f : a -> Int\nf x = x", "The body of `f` is `a`"},
 		{"f : a -> a -> Bool\nf x y = x < y", "should be `comparable`"},
 		{"f : Int -> Int\nf x y = x", "its type allows only 1"},
-		{"main = (\\x -> x) < (\\x -> x)", "should be `comparable`"},
-		{"main = 1 ++ 2", "should be `appendable`"},
+		{"main = (\\x -> x) < (\\x -> x)", "can be compared"},
+		{"main = 1 ++ 2", "joins text, bytes or lists. `String.fromInt`"},
+		{"main = \"a\" ++ 2", "1:15: The right side of `++` is `Int`"},
+		{"f x = x ++ [ 1 ]\nmain = f \"a\"", "should be `List Int`"},
 		{"f : Foo\nf = 1", "cannot find a type called `Foo`"},
 		{"f : Maybe\nf = Nothing", "`Maybe` takes 1 argument, but it is given 0"},
 		{"type A = B c", "uses `c`"},
@@ -325,6 +327,7 @@ func FuzzCompile(f *testing.F) {
 	f.Add(lists)
 	f.Add("type alias R a = { a : Int, b : a }\nf : R a -> comparable -> Int\nf r x = { r | a = 1 }.a\ng = .b (R 1 \"x\") ++ \"y\"")
 	f.Add("f x = case x of\n  ( [], _ ) -> 1\n  ( _, Just 1 ) -> let y = \"a\" in 2\n  _ -> 3")
+	f.Add("type T a = L | N { l : T a, x : ( Int, a ) }\ntype alias R = { t : T (Maybe Int), d : Dict String R2 }\ntype alias R2 = { b : List Bytes }\nc : Codec R\nc = Codec.autoFrom { t = L, d = Dict.empty }\nm = Codec.auto.encode (N { l = L, x = ( 1, 'a' ) })")
 	f.Fuzz(func(t *testing.T, src string) {
 		if len(src) < 4000 {
 			_, _ = compile(src, nil, 10_000, false)

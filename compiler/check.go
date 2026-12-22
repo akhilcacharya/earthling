@@ -14,7 +14,9 @@ type checker struct {
 	names        map[string]*scheme // every value in view
 	rigid        map[string]ty      // type variables of the annotations around here
 	level        int
+	inside       string     // the top-level definition being checked
 	records      map[any]ty // the record type at each node that needs field positions
+	autos        []auto     // codecs to write once every type is known
 }
 
 func newChecker() *checker {
@@ -339,6 +341,9 @@ func (c *checker) definitions(decls []*valueDecl) {
 			}
 		}
 		for i, d := range group {
+			if c.level == 1 {
+				c.inside = d.name
+			}
 			if d.declared != nil {
 				c.annotated(d)
 			} else {
@@ -460,7 +465,11 @@ func (c *checker) pattern(p pattern) ty {
 
 func (c *checker) lookup(e *nameExpr) ty {
 	if s := c.names[e.name]; s != nil {
-		return c.instantiate(s)
+		t := c.instantiate(s)
+		if e.name == codecAuto || e.name == codecAutoFrom {
+			c.autos = append(c.autos, auto{e, t, c.inside})
+		}
+		return t
 	}
 	if k := c.constructors[e.name]; k != nil {
 		return c.instantiate(k.typ)
@@ -601,11 +610,34 @@ func (c *checker) call(e *callExpr) ty {
 
 func upperFirst(s string) string { return strings.ToUpper(s[:1]) + s[1:] }
 
+func isName(t ty, name string) bool {
+	k, ok := t.(*tcon)
+	return ok && k.name == name
+}
+
 func (c *checker) operator(e *opExpr) ty {
 	left, right := c.expr(e.left), c.expr(e.right)
 	both := func(l, r ty) {
 		want(e.left.at(), left, l, "The left side of `%s` is %s, but it should be %s.", e.op)
 		want(e.right.at(), right, r, "The right side of `%s` is %s, but it should be %s.", e.op)
+	}
+	// allow explains in words what the types of comparable and appendable would not.
+	allow := func(needs constraint, why string) {
+		for _, side := range []struct {
+			name string
+			e    expr
+			t    ty
+		}{{"left", e.left, left}, {"right", e.right, right}} {
+			t := prune(side.t)
+			if _, open := t.(*tvar); open || satisfy(t, needs) {
+				continue
+			}
+			hint := ""
+			if isName(t, "Int") {
+				hint = " `String.fromInt` turns a number into text."
+			}
+			fail(side.e.at(), "The %s side of `%s` is `%s`, but %s.%s", side.name, e.op, typeNames{}.show(t), why, hint)
+		}
 	}
 	switch e.op {
 	case "+", "-", "*", "//", "^":
@@ -619,10 +651,12 @@ func (c *checker) operator(e *opExpr) ty {
 		both(t, t)
 		return tBool
 	case "<", ">", "<=", ">=":
+		allow(comparable, "only numbers, text, bytes and characters can be compared, and lists and pairs of those")
 		t := c.fresh(comparable)
 		both(t, t)
 		return tBool
 	case "++":
+		allow(appendable, "`++` joins text, bytes or lists")
 		t := c.fresh(appendable)
 		both(t, t)
 		return t

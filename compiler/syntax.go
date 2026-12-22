@@ -64,6 +64,7 @@ type (
 	nameExpr struct { // a variable, or a constructor if it starts with a capital
 		pos  Pos
 		name string
+		is   expr // what the compiler wrote in its place, as for Codec.auto
 	}
 	intExpr struct {
 		pos Pos

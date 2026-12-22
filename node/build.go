@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/akhilcacharya/earthling/core"
+	"github.com/akhilcacharya/earthling/std"
 )
 
 const (
@@ -50,7 +51,7 @@ func (b *beginning) Write(p []byte) (int, error) {
 }
 
 // place is where an error is, as the compiler writes it.
-var place = regexp.MustCompile(`^(\d+):(\d+): `)
+var place = regexp.MustCompile(`^(?:([\w/]+\.earth):)?(\d+):(\d+): `)
 
 // compile runs the compiler in a process of its own, in an empty folder. The source is
 // a stranger's, and may be made to take for ever or all memory.
@@ -60,6 +61,17 @@ func (n *Node) compile(source string) (*Package, error) {
 	}
 	if strings.ContainsAny(source, turningMarks) {
 		return nil, errors.New("Its source has hidden marks that make text read in another order than it runs.")
+	}
+	main, others, err := splitFiles(source)
+	if err != nil {
+		return nil, err
+	}
+	files := map[string]string{}
+	for name, text := range others {
+		if _, isStd := std.Modules()[strings.ReplaceAll(strings.TrimSuffix(name, ".earth"), "/", ".")]; isStd {
+			return nil, fmt.Errorf("Its file %s has the name of a standard module.", name)
+		}
+		files[name] = text
 	}
 	failed := func(err error) (*Package, error) {
 		n.opt.Log.Printf("building an app: %v", err)
@@ -77,10 +89,18 @@ func (n *Node) compile(source string) (*Package, error) {
 		return failed(err)
 	}
 	defer os.RemoveAll(dir)
-	// No module can be called App, so the source cannot import itself.
+	// No module can be called App, so the source cannot import itself, and none of the
+	// other files can take the place of this one.
 	in, out := filepath.Join(dir, "App.earth"), filepath.Join(dir, "app.pkg")
-	if err := os.WriteFile(in, []byte(source), 0o600); err != nil {
-		return failed(err)
+	files["App.earth"] = main
+	for name, text := range files {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return failed(err)
+		}
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			return failed(err)
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), n.buildLimit)
 	defer cancel()
@@ -101,7 +121,10 @@ func (n *Node) compile(source string) (*Package, error) {
 		return nil, fmt.Errorf("It took more than %v to build.", n.buildLimit)
 	case errors.As(err, &exit) && exit.ExitCode() == 1:
 		words := strings.TrimSpace(strings.TrimPrefix(string(said), in+":"))
-		return nil, errors.New(place.ReplaceAllString(words, "Line $1, column $2: "))
+		if at := place.FindStringSubmatch(words); at != nil && at[1] != "" {
+			return nil, fmt.Errorf("%s, line %s, column %s: %s", at[1], at[2], at[3], words[len(at[0]):])
+		}
+		return nil, errors.New(place.ReplaceAllString(words, "Line $2, column $3: "))
 	case errors.As(err, &exit):
 		return nil, errors.New("The compiler could not finish with it.")
 	case err != nil:
@@ -119,6 +142,10 @@ func (n *Node) compile(source string) (*Package, error) {
 	p, err := DecodePackage(data)
 	if err != nil {
 		return failed(err)
+	}
+	// A file that the app does not use would only mislead whoever reads the source.
+	if p.sourceHash() != core.HashOf([]byte(source)) {
+		return nil, errors.New("It has files that it does not use.")
 	}
 	return p, nil
 }

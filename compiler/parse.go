@@ -456,7 +456,7 @@ func (p *parser) value() expr {
 	case accessor:
 		return &accessorExpr{t.pos, t.text}
 	case lower, upper:
-		return &nameExpr{t.pos, t.text}
+		return &nameExpr{pos: t.pos, name: t.text}
 	case number:
 		return &intExpr{t.pos, t.num}
 	case text:
@@ -474,7 +474,7 @@ func (p *parser) value() expr {
 				if _, ok := operators[op.text]; ok {
 					p.next++
 					p.expect(symbol, ")", "after this operator")
-					a, b := &nameExpr{op.pos, "$left"}, &nameExpr{op.pos, "$right"}
+					a, b := &nameExpr{pos: op.pos, name: "$left"}, &nameExpr{pos: op.pos, name: "$right"}
 					return &lambdaExpr{op.pos, []pattern{&namePattern{op.pos, "$left"}, &namePattern{op.pos, "$right"}},
 						&opExpr{op.pos, op.text, a, b}}
 				}
@@ -516,7 +516,7 @@ func (p *parser) record(at Pos) expr {
 		value(p.name(lower, "the name of a field"))
 	}
 	if update {
-		return &updateExpr{at, &nameExpr{name.pos, name.text}, fields}
+		return &updateExpr{at, &nameExpr{pos: name.pos, name: name.text}, fields}
 	}
 	return &recordExpr{at, fields}
 }

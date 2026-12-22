@@ -38,13 +38,21 @@ type Msg
     | SpinClicked
 
 
+{-| What a new guestbook starts with, and what one from an older version gets for the
+fields that it lacks.
+-}
+init : Model
+init =
+    { entries = BigDict.empty, recent = [], pinned = [], count = 0, name = "", text = "", banner = "" }
+
+
 app : App Model Msg
 app =
-    { init = { entries = BigDict.empty, recent = [], pinned = [], count = 0, name = "", text = "", banner = "" }
+    { init = init
     , incoming = incoming
     , update = update
     , view = view
-    , codec = codec
+    , codec = Codec.autoFrom init
     }
 
 
@@ -229,25 +237,6 @@ viewEntry entry =
         ]
 
 
-codec : Codec Model
-codec =
-    Codec.record Model
-        |> Codec.field "entries" .entries (Codec.bigDict Codec.bytes entryCodec)
-        |> Codec.field "recent" .recent (Codec.list entryCodec)
-        |> Codec.fieldOr "pinned" .pinned (Codec.list entryCodec) []
-        |> Codec.field "count" .count Codec.int
-        |> Codec.field "name" .name Codec.string
-        |> Codec.field "text" .text Codec.string
-        |> Codec.field "banner" .banner Codec.string
-        |> Codec.done
-
-
 entryCodec : Codec Entry
 entryCodec =
-    Codec.record Entry
-        |> Codec.field "id" .id Codec.bytes
-        |> Codec.field "name" .name Codec.string
-        |> Codec.field "text" .text Codec.string
-        |> Codec.field "at" .at Codec.int
-        |> Codec.fieldOr "pinned" .pinned Codec.bool False
-        |> Codec.done
+    Codec.autoFrom { id = Bytes.empty, name = "", text = "", at = 0, pinned = False }

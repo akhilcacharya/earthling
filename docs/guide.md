@@ -89,7 +89,7 @@ A removed app leaves its data behind until you purge it. `install --restore` pic
 
 ## Writing an app
 
-An app is one file with five parts. If you know Elm, you know most of it already.
+An app has five parts. If you know Elm, you know most of it already.
 
 | Part | What it is |
 | --- | --- |
@@ -97,7 +97,7 @@ An app is one file with five parts. If you know Elm, you know most of it already
 | `incoming` | Which outside events it wants to hear, such as a timer or a friend's message |
 | `update` | Takes a message and the state; returns the new state and a list of effects |
 | `view` | Draws the state as a page |
-| `codec` | Says how to save the state, and how to read it back after an upgrade |
+| `codec` | How to save the state. `Codec.auto` has the compiler work it out |
 
 Here is the heart of the notes app, `demo/Notes.earth`:
 
@@ -131,6 +131,43 @@ update context msg model =
 ```
 
 There is no database call and no save button in the code. The new state is the save.
+
+### Saving
+
+`codec = Codec.auto` covers nearly every type: records, your own types, lists, dictionaries, and types that hold themselves. You do not list any fields. A type with a function in it cannot be saved, and the compiler says so.
+
+When a new version of an app gets a new field, the saved data does not have it. Say what to start from:
+
+```elm
+codec = Codec.autoFrom init
+```
+
+A saved field that is missing is then taken from `init`. This works for the fields of that one record. For a record inside a list, give that record its own codec, as here for an entry that can now be pinned:
+
+```elm
+entryCodec : Codec Entry
+entryCodec =
+    Codec.autoFrom { id = Bytes.empty, name = "", text = "", at = 0, pinned = False }
+```
+
+You do not have to mention `entryCodec` anywhere else. The compiler uses a codec that you wrote for exactly that type wherever the type turns up. It must have a type annotation, and be in the same file or in one that is imported.
+
+If you rename a field, `Codec.autoFrom` refuses the old data rather than lose it, and the upgrade does not happen. Say what became of the old name:
+
+```elm
+codec =
+    Codec.autoFrom init
+        |> Codec.renamed "text" "words"
+        |> Codec.without [ "colour" ]
+```
+
+With `Codec.auto` a missing field always refuses the upgrade, but a saved field that the app no longer has is dropped without a word.
+
+### Several files
+
+One file is one module, and its name is its path from the folder of the main file: `Garden/Plant.earth` starts with `module Garden.Plant exposing (Plant, water)`, and others write `import Garden.Plant`. A file may not have the name of a standard module, such as `List`.
+
+You build and install the main file, and the rest comes along. Someone you give the app to gets all the files, and can read them, but only if they come to less than 40 kB together.
 
 Two differences from Elm trip people up. Numbers are whole only, of any size: there are no decimals. And no function can take "any record with a name field": its type must list every field.
 

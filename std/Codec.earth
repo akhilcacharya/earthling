@@ -1,12 +1,31 @@
-module Codec exposing (Builder, Codec, bigDict, bool, bytes, dict, done, field, fieldOr, int, list, map, maybe, oneOf, pair, record, string, value)
+module Codec exposing (Builder, Codec, auto, autoFrom, bigDict, bool, box, bytes, char, checked, dict, done, field, fieldOr, int, lazy, list, map, maybe, misfit, oneOf, pair, record, renamed, set, string, triple, unit, value, without)
 
-{-| One description of a type that both saves and loads it. -}
+{-| One description of a type that both saves and loads it.
+
+The compiler can write it: `Codec.auto` is a codec for whatever type is needed where it
+stands. A codec that you write yourself for one of the types inside is used there, if it
+has a type annotation and this module defines it or imports its module.
+-}
 
 
 type alias Codec a =
     { encode : a -> Value
     , decode : Value -> Result String a
     }
+
+
+{-| The compiler puts the real one in its place, so this is never used. -}
+auto : Codec a
+auto =
+    { encode = \_ -> halt "Codec.auto", decode = \_ -> halt "Codec.auto" }
+
+
+{-| The same for a record that has got new fields. What a saved value lacks is taken from
+the record given here, such as the `init` of an app.
+-}
+autoFrom : a -> Codec a
+autoFrom _ =
+    auto
 
 
 value : Codec Value
@@ -76,6 +95,25 @@ bool =
 
                 _ ->
                     Err "expected True or False"
+    }
+
+
+char : Codec Char
+char =
+    map Char.fromCode Char.toCode int
+
+
+unit : Codec ()
+unit =
+    { encode = \_ -> VList []
+    , decode =
+        \v ->
+            case v of
+                VList [] ->
+                    Ok ()
+
+                _ ->
+                    Err "expected nothing"
     }
 
 
@@ -150,6 +188,38 @@ pair one two =
                 _ ->
                     Err "expected a pair"
     }
+
+
+triple : Codec a -> Codec b -> Codec c -> Codec ( a, b, c )
+triple one two three =
+    let
+        ( encodeOne, encodeTwo, encodeThree ) =
+            ( one.encode, two.encode, three.encode )
+
+        ( decodeOne, decodeTwo, decodeThree ) =
+            ( one.decode, two.decode, three.decode )
+    in
+    { encode = \( a, b, c ) -> VList [ encodeOne a, encodeTwo b, encodeThree c ]
+    , decode =
+        \v ->
+            case v of
+                VList [ a, b, c ] ->
+                    Result.map2 (\x ( y, z ) -> ( x, y, z )) (decodeOne a) (Result.map2 Tuple.pair (decodeTwo b) (decodeThree c))
+
+                _ ->
+                    Err "expected three values"
+    }
+
+
+set : Codec comparable -> Codec (Set comparable)
+set item =
+    map Set.fromList Set.toList (list item)
+
+
+{-| Saves what is in the box. -}
+box : Codec a -> Codec (Box a)
+box inner =
+    map Box.put Box.get inner
 
 
 dict : Codec comparable -> Codec v -> Codec (Dict comparable v)
@@ -299,4 +369,106 @@ done builder =
 
                 _ ->
                     Err "expected a record"
+    }
+
+
+
+-- WHEN A RECORD CHANGES
+
+
+{-| A field that had another name before. -}
+renamed : String -> String -> Codec a -> Codec a
+renamed old new inner =
+    let
+        change ( name, v ) =
+            if name == old then
+                ( new, v )
+
+            else
+                ( name, v )
+    in
+    before
+        (\fields ->
+            if List.any (\( name, _ ) -> name == new) fields then
+                fields
+
+            else
+                List.map change fields
+        )
+        inner
+
+
+{-| Fields that are gone, and what they held with them. -}
+without : List String -> Codec a -> Codec a
+without names inner =
+    before (List.filter (\( name, _ ) -> not (List.member name names))) inner
+
+
+{-| Change the fields of a saved record before it is read. -}
+before : (List ( String, Value ) -> List ( String, Value )) -> Codec a -> Codec a
+before change inner =
+    let
+        ( encode, decode ) =
+            ( inner.encode, inner.decode )
+    in
+    { encode = encode
+    , decode =
+        \v ->
+            case v of
+                VRecord fields ->
+                    decode (VRecord (change fields))
+
+                _ ->
+                    decode v
+    }
+
+
+
+-- FOR Codec.auto
+
+
+{-| A codec that may be part of itself. -}
+lazy : (() -> Codec a) -> Codec a
+lazy make =
+    { encode = \a -> (make ()).encode a, decode = \v -> (make ()).decode v }
+
+
+{-| Whatever is no variant of the type. -}
+misfit : String -> Value -> Result String a
+misfit names v =
+    case v of
+        VVariant name _ ->
+            Err ("`" ++ name ++ "` does not fit. It should be " ++ names)
+
+        _ ->
+            Err ("expected " ++ names)
+
+
+{-| When one field is missing and another is not known, it may just have a new name. To
+fill in the first and forget the second could then lose data.
+-}
+checked : List String -> Codec a -> Codec a
+checked names inner =
+    let
+        ( encode, decode ) =
+            ( inner.encode, inner.decode )
+    in
+    { encode = encode
+    , decode =
+        \v ->
+            case v of
+                VRecord fields ->
+                    let
+                        saved =
+                            List.map Tuple.first fields
+                    in
+                    case ( List.filter (\n -> not (List.member n saved)) names, List.filter (\n -> not (List.member n names)) saved ) of
+                        ( new :: _, old :: _ ) ->
+                            Err ("it has no `" ++ new ++ "`, but it has `" ++ old ++ "`, which this version does not know. If that is its old name, add Codec.renamed \"" ++ old ++ "\" \"" ++ new ++ "\". If it is gone for good, add Codec.without [ \"" ++ old ++ "\" ]")
+
+                        _ ->
+                            decode v
+
+                _ ->
+                    decode v
     }

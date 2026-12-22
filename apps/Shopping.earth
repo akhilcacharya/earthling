@@ -198,17 +198,8 @@ everything we made has 8 bytes.
 listCodec : Codec (List Item)
 listCodec =
     let
-        items =
-            Codec.list
-                (Codec.record Item
-                    |> Codec.field "id" .id Codec.bytes
-                    |> Codec.field "text" .text Codec.string
-                    |> Codec.field "done" .done Codec.bool
-                    |> Codec.done
-                )
-
         decode value =
-            case items.decode value of
+            case itemsCodec.decode value of
                 Ok list ->
                     if List.length list > mostItems || not (List.all (\item -> isGood item.text && Bytes.length item.id == 8) list) then
                         Err "not a list that could be made here"
@@ -219,7 +210,12 @@ listCodec =
                 Err why ->
                     Err why
     in
-    { encode = items.encode, decode = decode }
+    { encode = itemsCodec.encode, decode = decode }
+
+
+itemsCodec : Codec (List Item)
+itemsCodec =
+    Codec.auto
 
 
 msgCodec : Codec Msg

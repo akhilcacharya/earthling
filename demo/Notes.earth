@@ -23,7 +23,7 @@ app =
     , incoming = always Nothing
     , update = update
     , view = view
-    , codec = codec
+    , codec = Codec.auto
     }
 
 
@@ -74,21 +74,3 @@ viewNote note =
         , Html.small [] [ Html.text (Time.toText note.at) ]
         , Html.button [ Html.onClick (DeleteClicked note.id) ] [ Html.text "Delete" ]
         ]
-
-
-codec : Codec Model
-codec =
-    Codec.record Model
-        |> Codec.field "notes" .notes (Codec.list noteCodec)
-        |> Codec.field "draft" .draft Codec.string
-        |> Codec.field "nextId" .nextId Codec.int
-        |> Codec.done
-
-
-noteCodec : Codec Note
-noteCodec =
-    Codec.record Note
-        |> Codec.field "id" .id Codec.int
-        |> Codec.field "text" .text Codec.string
-        |> Codec.field "at" .at Codec.int
-        |> Codec.done

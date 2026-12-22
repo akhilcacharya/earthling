@@ -63,7 +63,7 @@ func compile(src string, read func(string) (string, bool), budget int64, isStd b
 			p, err = nil, bad
 		}
 	}()
-	l := &loader{read: read, exports: map[string]*exports{}, state: map[string]int{}}
+	l := &loader{read: read, exports: map[string]*exports{}, state: map[string]int{}, clear: map[string]bool{}}
 	root := l.load("Main", src, isStd)
 	if _, taken := std.Modules()[root.name]; taken && !isStd {
 		fail(Pos{1, 1}, "The standard library already has a module called `%s`. Pick another name.", root.name)
@@ -81,6 +81,7 @@ func compile(src string, read func(string) (string, bool), budget int64, isStd b
 			module = m.name
 			c.declareTypes(m.types)
 			c.definitions(m.values)
+			c.writeCodecs(m, l)
 			g.define(m.values)
 		}()
 	}
@@ -302,6 +303,10 @@ func sortDecls(decls []*valueDecl, typed bool) [][]*valueDecl {
 func mentions(e expr, f func(string)) {
 	switch e := e.(type) {
 	case *nameExpr:
+		if e.is != nil {
+			mentions(e.is, f)
+			return
+		}
 		f(e.name)
 	case *listExpr:
 		for _, i := range e.items {
@@ -558,6 +563,9 @@ func coreOp(name string) (*core.OpCode, int) {
 }
 
 func (g *generator) name(e *nameExpr) named.Expr {
+	if e.is != nil {
+		return g.expr(e.is)
+	}
 	if code, n := coreOp(e.name); n > 0 {
 		f := named.Function{}
 		var args []named.Expr

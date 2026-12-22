@@ -1,0 +1,113 @@
+module Everything exposing (..)
+
+
+
+type Colour
+    = Red
+    | Green
+    | Custom Int Int Int
+
+
+type Tree
+    = Leaf
+    | Node { left : Tree, right : Tree, label : String }
+
+
+type Pile a
+    = Empty
+    | On a (Pile a)
+
+
+type Wrapped
+    = Wrapped { count : Int }
+
+
+type alias Everything =
+    { int : Int, text : String, raw : Bytes, flag : Bool, letter : Char, nothing : ()
+    , two : ( Int, String ), three : ( Int, String, Bool ), list : List (List Int)
+    , maybe : Maybe (Maybe Int), dict : Dict String Colour, set : Set Int
+    , big : BigDict Int String, value : Value, tree : Tree, pile : Pile Int
+    , colour : Colour, inner : { x : Int, y : Colour }, empty : {}, w : Wrapped, box : Box Colour
+    , time : Time, pair : ( Tree, Pile String )
+    }
+
+
+sample : Everything
+sample =
+    { int = -5, text = "hé", raw = String.toBytes "abc", flag = True, letter = 'x', nothing = ()
+    , two = ( 1, "a" ), three = ( 2, "b", False ), list = [ [ 1, 2 ], [], [ 3 ] ]
+    , maybe = Just Nothing, dict = Dict.fromList [ ( "r", Red ), ( "c", Custom 1 2 3 ) ], set = Set.fromList [ 3, 1, 2 ]
+    , big = BigDict.insert 4 "four" BigDict.empty, value = VInt 3, tree = Node { left = Leaf, right = Node { left = Leaf, right = Leaf, label = "in" }, label = "out" }
+    , pile = On 1 (On 2 Empty), colour = Green, inner = { x = 1, y = Red }, empty = {}, w = Wrapped { count = 9 }, box = Box.put (Custom 7 8 9)
+    , time = 12345, pair = ( Leaf, On "p" Empty )
+    }
+
+
+codec : Codec Everything
+codec =
+    Codec.auto
+
+
+again : Everything
+again =
+    case codec.decode (codec.encode sample) of
+        Ok e ->
+            e
+
+        Err e ->
+            halt e
+
+
+type alias Old =
+    { a : Int }
+
+
+type alias New =
+    { a : Int, b : List Int }
+
+
+newer : Codec New
+newer =
+    Codec.autoFrom { a = 0, b = [ 7 ] }
+
+
+strict : Codec New
+strict =
+    Codec.auto
+
+
+checks : List Bool
+checks =
+    [ codec.encode again == codec.encode sample
+    , { again | big = sample.big, dict = sample.dict } == sample
+    , Dict.toList again.dict == Dict.toList sample.dict
+    , BigDict.toList again.big == BigDict.toList sample.big
+    , newer.encode { a = 1, b = [ 2 ] } == VRecord [ ( "a", VInt 1 ), ( "b", VList [ VInt 2 ] ) ]
+    , newer.decode (VRecord [ ( "a", VInt 1 ) ]) == Ok { a = 1, b = [ 7 ] }
+    , newer.decode (VRecord [ ( "a", VInt 1 ), ( "b", VList [] ), ( "c", VInt 1 ) ]) == Ok { a = 1, b = [] }
+    , says "Codec.renamed \"c\" \"b\"" (newer.decode (VRecord [ ( "a", VInt 1 ), ( "c", VInt 1 ) ]))
+    , (Codec.renamed "c" "b" newer).decode (VRecord [ ( "a", VInt 1 ), ( "c", VList [] ) ]) == Ok { a = 1, b = [] }
+    , (Codec.renamed "c" "b" newer).decode (VRecord [ ( "b", VList [] ), ( "a", VInt 1 ) ]) == Ok { a = 1, b = [] }
+    , (Codec.without [ "c" ] newer).decode (VRecord [ ( "a", VInt 1 ), ( "c", VList [] ) ]) == Ok { a = 1, b = [ 7 ] }
+    , says "b" (strict.decode (VRecord [ ( "a", VInt 1 ) ]))
+    , strict.decode (VRecord [ ( "a", VInt 1 ), ( "b", VList [] ), ( "z", VInt 1 ) ]) == Ok { a = 1, b = [] }
+    , says "It should be Red, Green or Custom" (colours.decode (VVariant "Blue" []))
+    , says "expected Red, Green or Custom" (colours.decode (VInt 1))
+    , says "" (colours.decode (VVariant "Red" [ VInt 1 ]))
+    , colours.encode (Custom 1 2 3) == VVariant "Custom" [ VInt 1, VInt 2, VInt 3 ]
+    ]
+
+
+colours : Codec Colour
+colours =
+    Codec.auto
+
+
+says : String -> Result String a -> Bool
+says text result =
+    case result of
+        Err e ->
+            String.contains text e
+
+        Ok _ ->
+            False

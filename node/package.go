@@ -11,6 +11,7 @@ import (
 
 	"github.com/akhilcacharya/earthling/compiler"
 	"github.com/akhilcacharya/earthling/core"
+	"github.com/akhilcacharya/earthling/std"
 )
 
 // Package is a compiled module in a box, with every box it needs.
@@ -30,10 +31,17 @@ func BuildFile(path string) (*Package, error) {
 	if err != nil {
 		return nil, err
 	}
-	alone := true
+	files := map[string]string{}
 	p, err := compiler.CompileWith(string(src), func(name string) (string, bool) {
-		alone = false
-		src, err := os.ReadFile(filepath.Join(filepath.Dir(path), strings.ReplaceAll(name, ".", "/")+".earth"))
+		file := strings.ReplaceAll(name, ".", "/") + ".earth"
+		// The name of the main file means nothing, so it may be that of a standard module.
+		if _, isStd := std.Modules()[name]; isStd && file == filepath.Base(path) {
+			return "", false
+		}
+		src, err := os.ReadFile(filepath.Join(filepath.Dir(path), file))
+		if err == nil {
+			files[file] = string(src)
+		}
 		return string(src), err == nil
 	})
 	if bad := (*compiler.Error)(nil); errors.As(err, &bad) && bad.File == "" {
@@ -41,7 +49,8 @@ func BuildFile(path string) (*Package, error) {
 	} else if err != nil {
 		return nil, err
 	}
-	return newPackage(p, src, alone), nil
+	all, clear := joinFiles(string(src), files)
+	return newPackage(p, []byte(all), clear), nil
 }
 
 // BuildStd compiles a module that comes with Earthling, such as Kernel.
@@ -54,8 +63,8 @@ func BuildStd(name string) (*Package, error) {
 }
 
 // newPackage puts what a program exposes in a package. With keep, the source goes in
-// too, for giving the app to others. That is no use if it needs more files. The name
-// of that entry has a space, so nothing in a program can be called that.
+// too, for giving the app to others. The name of that entry has a space, so nothing in
+// a program can be called that.
 func newPackage(p *compiler.Program, src []byte, keep bool) *Package {
 	hash := core.HashOf(src)
 	var exposed []core.Value
@@ -172,4 +181,14 @@ func LoadPackage(path string) (*Package, error) {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return p, nil
+}
+
+// sourceHash is that of the source that the package was built from, as the root has it.
+func (p *Package) sourceHash() (h core.Hash) {
+	v, err := core.Decode(p.Boxes[p.Root])
+	if t, ok := v.(*core.Tagged); err == nil && ok && len(t.Fields) == 3 {
+		b, _ := t.Fields[2].(core.Bytes)
+		copy(h[:], b)
+	}
+	return h
 }

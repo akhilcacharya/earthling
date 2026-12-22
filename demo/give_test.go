@@ -1,6 +1,8 @@
 package demo
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +15,8 @@ import (
 // giftSource is a small app that shares lines with the same app on other nodes. It
 // also has a button to fetch something, which only its second version is meant to need.
 const giftSource = `module Lines exposing (app)
+
+import Parts.Title exposing (title)
 
 
 type Msg
@@ -50,7 +54,7 @@ app =
     , view =
         \( typed, lines ) ->
             Html.div []
-                [ Html.h1 [] [ Html.text "TITLE" ]
+                [ Html.h1 [] [ Html.text title ]
                 , Html.input [ Html.placeholder "A line", Html.value typed, Html.onInput Typed ] []
                 , Html.button [ Html.onClick AddClicked ] [ Html.text "Add" ]
                 , Html.button [ Html.onClick FetchClicked ] [ Html.text "Fetch" ]
@@ -64,8 +68,14 @@ app =
 func TestGive(t *testing.T) {
 	t.Parallel()
 	version := func(title string) string {
-		path := filepath.Join(t.TempDir(), "Lines.earth")
-		if err := os.WriteFile(path, []byte(strings.Replace(giftSource, "TITLE", title, 1)), 0o600); err != nil {
+		// Of two files, as larger apps are.
+		dir := t.TempDir()
+		path, part := filepath.Join(dir, "Lines.earth"), filepath.Join(dir, "Parts", "Title.earth")
+		err := errors.Join(
+			os.Mkdir(filepath.Dir(part), 0o700),
+			os.WriteFile(path, []byte(giftSource), 0o600),
+			os.WriteFile(part, []byte(fmt.Sprintf("module Parts.Title exposing (title)\n\n\ntitle : String\ntitle =\n    %q\n", title)), 0o600))
+		if err != nil {
 			t.Fatal(err)
 		}
 		return path
@@ -116,6 +126,8 @@ func TestGive(t *testing.T) {
 	}
 	card.until("the build", button("Install"))
 	shows(card, "It does not ask to: answer anyone on the web, fetch from the web, talk to your other apps, set timers.")
+	card.click("Read it")
+	shows(card, "-------- FILE Parts/Title.earth --------")
 	card.click("Install")
 	shows(card, "Installed lines.")
 	if !slices.Contains(card.apps, "lines") {
@@ -186,7 +198,8 @@ func TestGive(t *testing.T) {
 func TestBuildOutlivesCtrlC(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	slow := strings.Replace(giftSource, `init = ( "", [] )`, `init = ( String.fromInt (List.length (List.foldl (\n so -> List.map (\m -> m + n) so) [ 1 ] (List.range 0 9000000))), [] )`, 1)
+	alone := strings.NewReplacer("import Parts.Title exposing (title)", "", "text title", `text "Slow"`).Replace(giftSource)
+	slow := strings.Replace(alone, `init = ( "", [] )`, `init = ( String.fromInt (List.length (List.foldl (\n so -> List.map (\m -> m + n) so) [ 1 ] (List.range 0 9000000))), [] )`, 1)
 	if err := os.WriteFile(filepath.Join(dir, "Lines.earth"), []byte(slow), 0o600); err != nil {
 		t.Fatal(err)
 	}

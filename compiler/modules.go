@@ -34,6 +34,7 @@ type exports struct {
 	values   map[string]bool
 	types    map[string]bool
 	variants map[string][]string // by type; a record alias has itself
+	hidden   *module             // all that the module has, seen or not
 }
 
 func (m *module) variantsOf(d *typeDecl) []string {
@@ -51,7 +52,7 @@ func (m *module) variantsOf(d *typeDecl) []string {
 }
 
 func (m *module) exports() *exports {
-	e := &exports{map[string]bool{}, map[string]bool{}, map[string][]string{}}
+	e := &exports{map[string]bool{}, map[string]bool{}, map[string][]string{}, m}
 	values, types := map[string]*valueDecl{}, map[string]*typeDecl{}
 	for _, d := range m.values {
 		values[d.name] = d
@@ -138,6 +139,7 @@ type loader struct {
 	exports map[string]*exports
 	state   map[string]int // 1 while loading, 2 when done
 	order   []*module
+	clear   map[string]bool // standard modules that no file here is named after
 }
 
 func (l *loader) load(name, src string, isStd bool) *module {
@@ -183,6 +185,18 @@ func (l *loader) need(at Pos, name string) *exports {
 	}
 	l.exports[name] = l.load(name, src, false).exported
 	return l.exports[name]
+}
+
+// clash reports a file that is named after a standard module. The name means that
+// module, so the file would do nothing, and its author would never learn why.
+func (l *loader) clash(at Pos, name string) {
+	if l.read == nil || l.clear[name] || name == "Core" || stdExports()[name] == nil {
+		return
+	}
+	if _, ok := l.read(name); ok {
+		fail(at, "There is a file `%s` here, but the standard library already has a module called `%s`. Give the file and its module another name.", fileOf(name), name)
+	}
+	l.clear[name] = true
 }
 
 // use makes sure a module is compiled before the one that uses it.
@@ -240,6 +254,9 @@ func newResolver(m *module, l *loader) *resolver {
 	defaults := *r
 	r.values, r.ctors, r.types = map[string][]string{}, map[string][]string{}, map[string][]string{}
 	for _, i := range m.imports {
+		if !m.std {
+			l.clash(i.pos, i.name)
+		}
 		e := l.need(i.pos, i.name)
 		for _, t := range i.exposing.values {
 			if !e.values[t.text] {
@@ -286,15 +303,51 @@ func short(full string) string { return full[strings.LastIndexByte(full, '.')+1:
 func (r *resolver) find(at Pos, table map[string][]string, name, what string) string {
 	found := table[name]
 	if len(found) == 0 {
+		r.hidden(at, name)
 		fail(at, "I cannot find %s called `%s`.", what, name)
 	}
 	if len(found) > 1 {
 		fail(at, "`%s` could mean %s. Write the one you want in full.", name, strings.Join(found, " or "))
 	}
 	if module := moduleOf(found[0]); module != r.m.name {
+		if !r.m.std {
+			r.l.clash(at, module)
+		}
 		r.l.use(at, module)
 	}
 	return found[0]
+}
+
+// hidden reports a name that its module does have, but keeps to itself.
+func (r *resolver) hidden(at Pos, full string) {
+	if !strings.Contains(full, ".") {
+		return
+	}
+	module, name := moduleOf(full), short(full)
+	e := stdExports()[module]
+	for _, i := range r.m.imports {
+		if i.as == module {
+			e, module = r.l.need(i.pos, i.name), i.name
+		}
+	}
+	if e == nil || module == "Core" {
+		return
+	}
+	for _, d := range e.hidden.values {
+		if d.name == name || d.name == module+"."+name {
+			fail(at, "The module `%s` has `%s`, but does not expose it.", module, name)
+		}
+	}
+	for _, d := range e.hidden.types {
+		if (d.name == name || d.name == module+"."+name) && !e.types[name] {
+			fail(at, "The module `%s` has a type `%s`, but does not expose it.", module, name)
+		}
+		for _, v := range d.variants {
+			if v.name == name || v.name == module+"."+name {
+				fail(at, "The module `%s` keeps the variant `%s` to itself. To share it, the module can expose `%s(..)`.", module, name, strings.TrimPrefix(d.name, module+"."))
+			}
+		}
+	}
 }
 
 func (r *resolver) module() {

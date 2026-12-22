@@ -56,7 +56,7 @@ app =
     , incoming = incoming
     , update = update
     , view = view
-    , codec = codec
+    , codec = Codec.auto
     }
 
 
@@ -661,45 +661,3 @@ viewSlot id slot =
 
 
 -- SAVING
-
-
-codec : Codec Model
-codec =
-    Codec.record Model
-        |> Codec.field "parties" .parties (Codec.list partyCodec)
-        |> Codec.field "showing" .showing (Codec.maybe Codec.bytes)
-        |> Codec.field "titleTyped" .titleTyped Codec.string
-        |> Codec.field "slotTyped" .slotTyped Codec.string
-        |> Codec.field "deleting" .deleting Codec.bool
-        |> Codec.field "problem" .problem Codec.string
-        |> Codec.field "clickedAt" .clickedAt Codec.int
-        |> Codec.done
-
-
-partyCodec : Codec Party
-partyCodec =
-    Codec.record Party
-        |> Codec.field "id" .id Codec.bytes
-        |> Codec.field "title" .title Codec.string
-        |> Codec.field "open" .open Codec.bool
-        |> Codec.field "nextSlot" .nextSlot Codec.int
-        |> Codec.field "slots" .slots (Codec.list slotCodec)
-        |> Codec.done
-
-
-slotCodec : Codec Slot
-slotCodec =
-    Codec.record Slot
-        |> Codec.field "id" .id Codec.int
-        |> Codec.field "what" .what Codec.string
-        |> Codec.field "taken" .taken (Codec.maybe claimCodec)
-        |> Codec.done
-
-
-claimCodec : Codec Claim
-claimCodec =
-    Codec.record Claim
-        |> Codec.field "who" .who Codec.string
-        |> Codec.field "guest" .guest Codec.bytes
-        |> Codec.field "at" .at Codec.int
-        |> Codec.done

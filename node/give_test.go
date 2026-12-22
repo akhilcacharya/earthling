@@ -722,7 +722,7 @@ func TestLongestGivenApp(t *testing.T) {
 	d := newGiveDesk(t)
 	d.install("old", giveTab1, false)
 	d.install("long", giveTab1+strings.Repeat("--------\n", 5000), true)
-	d.open("pusher").shows("old Its source was not kept.", "long Its source is too long to give.", "pusher It has control of this node")
+	d.open("pusher").shows("old Its source was not kept, as", "long Its source is too long to give.", "pusher It has control of this node")
 	source := giveTab1 + "-- " + strings.Repeat("é", 18_000) + "\n"
 	source += strings.Repeat("\n", 40_000-len(source))
 	before := d.m.cost

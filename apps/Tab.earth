@@ -112,7 +112,7 @@ app =
     , incoming = incoming
     , update = update
     , view = view
-    , codec = codec
+    , codec = Codec.auto
     }
 
 
@@ -1340,52 +1340,6 @@ viewCheck name book sums =
 
 
 -- CODECS
-
-
-codec : Codec Model
-codec =
-    Codec.record Model
-        |> Codec.field "me" .me (Codec.maybe Codec.bytes)
-        |> Codec.field "people" .people (Codec.list peerCodec)
-        |> Codec.field "books" .books (Codec.list bookCodec)
-        |> Codec.field "amount" .amount Codec.string
-        |> Codec.field "what" .what Codec.string
-        |> Codec.field "how" .how howCodec
-        |> Codec.field "ticked" .ticked (Codec.list Codec.bytes)
-        |> Codec.field "showing" .showing (Codec.maybe Codec.bytes)
-        |> Codec.field "newName" .newName Codec.string
-        |> Codec.field "note" .note Codec.string
-        |> Codec.done
-
-
-peerCodec : Codec Peers.Peer
-peerCodec =
-    Codec.record Peers.Peer
-        |> Codec.field "id" .id Codec.bytes
-        |> Codec.field "name" .name Codec.string
-        |> Codec.done
-
-
-bookCodec : Codec Book
-bookCodec =
-    Codec.record Book
-        |> Codec.field "id" .id Codec.bytes
-        |> Codec.field "alone" .alone (Codec.maybe Codec.string)
-        |> Codec.field "lines" .lines (Codec.dict Codec.bytes lineCodec)
-        |> Codec.field "theirs" .theirs (Codec.maybe Codec.int)
-        |> Codec.done
-
-
-lineCodec : Codec Line
-lineCodec =
-    Codec.record Line
-        |> Codec.field "id" .id Codec.bytes
-        |> Codec.field "mine" .mine Codec.bool
-        |> Codec.field "pence" .pence Codec.int
-        |> Codec.field "what" .what Codec.string
-        |> Codec.field "at" .at Codec.int
-        |> Codec.field "answer" .answer (Codec.maybe Codec.bool)
-        |> Codec.done
 
 
 howCodec : Codec How

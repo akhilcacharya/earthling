@@ -108,7 +108,7 @@ app =
     , incoming = incoming
     , update = update
     , view = view
-    , codec = codec
+    , codec = Codec.auto
     }
 
 
@@ -926,65 +926,15 @@ writeSecret secret =
 -- SAVING
 
 
-codec : Codec Model
-codec =
-    Codec.record Model
-        |> Codec.field "me" .me (Codec.maybe peerCodec)
-        |> Codec.field "people" .people (Codec.list peerCodec)
-        |> Codec.field "rounds" .rounds (Codec.list roundCodec)
-        |> Codec.field "question" .question Codec.string
-        |> Codec.field "answer" .answer Codec.string
-        |> Codec.field "to" .to (Codec.maybe Codec.bytes)
-        |> Codec.field "typed" .typed (Codec.dict Codec.bytes Codec.string)
-        |> Codec.field "acted" .acted Codec.int
-        |> Codec.field "note" .note Codec.string
-        |> Codec.done
-
-
-peerCodec : Codec Peers.Peer
-peerCodec =
-    Codec.record Peers.Peer
-        |> Codec.field "id" .id Codec.bytes
-        |> Codec.field "name" .name Codec.string
-        |> Codec.done
-
-
-roundCodec : Codec Round
-roundCodec =
-    Codec.record Round
-        |> Codec.field "id" .id Codec.bytes
-        |> Codec.field "peer" .peer Codec.bytes
-        |> Codec.field "iAsked" .iAsked Codec.bool
-        |> Codec.field "kind" .kind kindCodec
-        |> Codec.field "question" .question Codec.string
-        |> Codec.field "lock" .lock Codec.bytes
-        |> Codec.field "at" .at Codec.int
-        |> Codec.field "stage" .stage { encode = writeStage, decode = readStage }
-        |> Codec.done
-
-
 kindCodec : Codec Kind
 kindCodec =
-    { encode =
-        \kind ->
-            case kind of
-                Words ->
-                    VVariant "Words" []
+    Codec.auto
 
-                Coin ->
-                    VVariant "Coin" []
-    , decode =
-        \value ->
-            case value of
-                VVariant "Words" [] ->
-                    Ok Words
 
-                VVariant "Coin" [] ->
-                    Ok Coin
-
-                _ ->
-                    Err "expected Words or Coin"
-    }
+{-| The secrets of a stage are not wrapped one by one, as the compiler would do it. -}
+stageCodec : Codec Stage
+stageCodec =
+    { encode = writeStage, decode = readStage }
 
 
 writeStage : Stage -> Value

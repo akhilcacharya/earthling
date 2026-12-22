@@ -1212,8 +1212,8 @@ restore saved =
 -- APPS THAT OTHERS GAVE
 
 
-{-| The source of an app, if it was kept in its package. The runtime leaves it out if
-the app has several files.
+{-| The source of an app, if it was kept in its package. If the app has several files,
+this is all of them, each after a line with its name.
 -}
 sourceOf : Installed -> Maybe String
 sourceOf app =
@@ -1236,7 +1236,7 @@ appInfos state =
                         Just "It has control of this node, so only the command line can install it."
 
                     else if source == Nothing then
-                        Just "Its source was not kept. That is so for apps made of several files, and for those from before apps could be given."
+                        Just "Its source was not kept, as older versions did not always do so. Upgrade it once from its source to change that."
 
                     else if size > longestSource then
                         Just "Its source is too long to give."

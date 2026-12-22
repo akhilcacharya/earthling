@@ -1373,35 +1373,14 @@ modelCodec : Rules model msg -> Codec (Model model msg)
 modelCodec rules =
     Codec.record Model
         |> Codec.field "linked" .linked Codec.bool
-        |> Codec.field "people" .people (Codec.list peerCodec)
+        |> Codec.field "people" .people Codec.auto
         |> Codec.field "sheets" .sheets (Codec.list (sheetCodec rules))
         |> Codec.field "showing" .showing Codec.bytes
         |> Codec.field "fields" .fields (Codec.dict Codec.string Codec.string)
-        |> Codec.field "offers" .offers (Codec.list offerCodec)
+        |> Codec.field "offers" .offers Codec.auto
         |> Codec.field "newTitle" .newTitle Codec.string
         |> Codec.field "removing" .removing Codec.bool
         |> Codec.field "note" .note Codec.string
-        |> Codec.done
-
-
-peerCodec : Codec Peers.Peer
-peerCodec =
-    Codec.record Peers.Peer
-        |> Codec.field "id" .id Codec.bytes
-        |> Codec.field "name" .name Codec.string
-        |> Codec.done
-
-
-offerCodec : Codec Offer
-offerCodec =
-    Codec.record Offer
-        |> Codec.field "from" .from Codec.bytes
-        |> Codec.field "id" .id Codec.bytes
-        |> Codec.field "title" .title Codec.string
-        |> Codec.field "version" .version Codec.int
-        |> Codec.field "upTo" .upTo Codec.int
-        |> Codec.field "sent" .sent Codec.int
-        |> Codec.field "model" .model Codec.value
         |> Codec.done
 
 
@@ -1429,7 +1408,7 @@ sheetCodec rules =
     Codec.record build
         |> Codec.field "id" .id Codec.bytes
         |> Codec.field "title" .title Codec.string
-        |> Codec.field "with" .with withCodec
+        |> Codec.field "with" .with Codec.auto
         |> Codec.field "starter" .starter Codec.bool
         |> Codec.field "agreed" .agreed rules.model
         |> Codec.field "upTo" .upTo Codec.int
@@ -1451,39 +1430,3 @@ moveCodec rules =
         |> Codec.field "starter" .starter Codec.bool
         |> Codec.field "msg" .msg rules.msg
         |> Codec.done
-
-
-withCodec : Codec With
-withCodec =
-    { encode =
-        \with ->
-            case with of
-                Alone ->
-                    VVariant "Alone" []
-
-                Offered id ->
-                    VVariant "Offered" [ VBytes id ]
-
-                Shared id ->
-                    VVariant "Shared" [ VBytes id ]
-
-                Parted id ->
-                    VVariant "Parted" [ VBytes id ]
-    , decode =
-        \value ->
-            case value of
-                VVariant "Alone" [] ->
-                    Ok Alone
-
-                VVariant "Offered" [ VBytes id ] ->
-                    Ok (Offered id)
-
-                VVariant "Shared" [ VBytes id ] ->
-                    Ok (Shared id)
-
-                VVariant "Parted" [ VBytes id ] ->
-                    Ok (Parted id)
-
-                _ ->
-                    Err "expected who a sheet is shared with"
-    }
