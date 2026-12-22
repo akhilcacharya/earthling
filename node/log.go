@@ -2,6 +2,7 @@ package node
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -52,7 +53,20 @@ func segmentPath(dir string, first int64) string {
 	return filepath.Join(dir, fmt.Sprintf("%016d.events", first))
 }
 
-var errTorn = errors.New("the last record is incomplete")
+var errTorn = errors.New("the record is incomplete")
+
+// damage is a record that cannot be read, with more after it than a crash leaves.
+type damage struct {
+	event   int64 // its number
+	segment int64 // the first event of its file
+	good    int64 // how much of that file is whole
+	err     error
+}
+
+func (d *damage) Error() string {
+	return fmt.Sprintf("event %d in the log is damaged: %v", d.event, d.err)
+}
+func (d *damage) Unwrap() error { return d.err }
 
 // readLog calls f with every record from the one numbered from on. good is the
 // length of the last segment up to the last whole record.
@@ -90,7 +104,7 @@ func readLog(dir string, from int64, f func(number int64, data []byte) error) (n
 					break
 				}
 				file.Close()
-				return 0, 0, fmt.Errorf("event %d in the log is damaged: %w", next, err)
+				return 0, 0, &damage{next, first, good, err}
 			}
 			if next >= from {
 				if err := f(next, data); err != nil {
@@ -138,6 +152,84 @@ func readRecord(r io.Reader) ([]byte, error) {
 		return nil, errTorn
 	}
 	return body, nil
+}
+
+// setAside copies the end of a file in the log to a file of its own, unless there is
+// nothing in it. A cut then never loses anything for good. It gives how much it kept.
+func setAside(path string, good, next int64) (int, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	tail, err := io.ReadAll(io.NewSectionReader(f, good, 1<<62))
+	if err != nil || len(bytes.Trim(tail, "\x00")) == 0 {
+		return 0, err
+	}
+	for i := 0; ; i++ {
+		cut := filepath.Join(filepath.Dir(path), fmt.Sprintf("%016d-%d.cut", next, i))
+		if _, err := os.Stat(cut); err == nil {
+			continue // from an earlier time
+		}
+		return len(tail), writeFile(cut, tail)
+	}
+}
+
+// Repair cuts the log off before its first damaged record, and keeps what it cuts off
+// in files beside it. It gives the last event that is left and how many bytes were cut.
+func Repair(dir string) (last int64, cut int, err error) {
+	store, err := openStore(filepath.Join(dir, "store.db")) // so that no node is running
+	if err != nil {
+		return 0, 0, err
+	}
+	defer store.db.Close()
+	snap, err := readSnapshot(dir)
+	if err != nil {
+		return 0, 0, err
+	}
+	logDir := filepath.Join(dir, "log")
+	next, _, err := readLog(logDir, 1, func(int64, []byte) error { return nil })
+	bad := (*damage)(nil)
+	if err == nil {
+		return next - 1, 0, nil
+	} else if !errors.As(err, &bad) {
+		return 0, 0, err
+	}
+	if snap != nil && snap.Number >= bad.event {
+		return 0, 0, fmt.Errorf("event %d is damaged, but the saved state is newer, from event %d. Cutting the log there would lose what is still whole", bad.event, snap.Number)
+	}
+	if bad.event == 1 {
+		return 0, 0, errors.New("the first event is damaged, so there is nothing to go on from")
+	}
+	starts, err := segments(logDir)
+	if err != nil {
+		return 0, 0, err
+	}
+	// The newest first, so that a crash on the way leaves a log with the same damage.
+	for _, first := range slices.Backward(starts) {
+		path := segmentPath(logDir, first)
+		if first < bad.segment {
+			break
+		}
+		good := int64(0)
+		if first == bad.segment {
+			good = bad.good
+		}
+		n, err := setAside(path, good, max(first, bad.event))
+		if err != nil {
+			return 0, 0, err
+		}
+		cut += n
+		if first == bad.segment {
+			err = os.Truncate(path, good)
+		} else {
+			err = os.Remove(path)
+		}
+		if err != nil {
+			return 0, 0, err
+		}
+	}
+	return bad.event - 1, cut, syncDir(logDir)
 }
 
 // openLog gets ready to append, cutting off a last record that a crash left

@@ -4,12 +4,15 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/akhilcacharya/earthling/core"
@@ -53,12 +56,16 @@ func (n *Node) stopDrivers() {
 	}
 }
 
-// clock fires timers. A test clock stands still until it is told to advance.
+// clock tells the node's time and fires timers. That time never goes back, not even if
+// the computer's clock was ahead for a while. It then runs on from there, at the usual
+// speed, until the computer's clock has caught up. A test clock stands still until it
+// is told to advance.
 type clock struct {
 	n      *Node
 	test   bool
 	mu     sync.Mutex
-	time   int64 // for a test clock
+	time   int64     // the latest time told
+	told   time.Time // when that was
 	timers map[int64]*timer
 }
 
@@ -68,16 +75,27 @@ type timer struct {
 }
 
 func newClock(n *Node, test bool, last int64) *clock {
-	// A test clock starts at a fixed moment, or goes on from the last event.
-	return &clock{n: n, test: test, time: max(last, 1_798_000_000_000), timers: map[int64]*timer{}}
+	if test {
+		last = max(last, 1_798_000_000_000)
+	}
+	return &clock{n: n, test: test, time: last, told: time.Now(), timers: map[int64]*timer{}}
 }
 
 func (c *clock) now() int64 {
-	if !c.test {
-		return time.Now().UnixMilli()
-	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.read()
+}
+
+func (c *clock) read() int64 {
+	if !c.test {
+		now := time.Now()
+		// Less than a millisecond is not lost, as told only moves with time.
+		if passed := now.Sub(c.told).Milliseconds(); passed > 0 {
+			c.time, c.told = c.time+passed, c.told.Add(time.Duration(passed)*time.Millisecond)
+		}
+		c.time = max(c.time, now.UnixMilli())
+	}
 	return c.time
 }
 
@@ -85,13 +103,10 @@ func (c *clock) set(id, at int64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	t := &timer{at: at}
-	now := c.time
-	if !c.test {
-		now = time.Now().UnixMilli()
-	}
+	now := c.read()
 	// One that is due already goes off by itself on a test clock too.
 	if !c.test || at <= now {
-		wait := min(max(at-now, 0), int64(24*time.Hour/time.Millisecond)*365)
+		wait := min(max(at, now)-now, int64(24*time.Hour/time.Millisecond)*365)
 		t.real = time.AfterFunc(time.Duration(wait)*time.Millisecond, func() {
 			c.mu.Lock()
 			current := c.timers[id] == t
@@ -153,13 +168,79 @@ func (c *clock) stop() {
 	}
 }
 
-// The kernel checks the host of each request, so redirects are left to the app.
+const (
+	maxFetch  = 1 << 20
+	mostFetch = 32 // at once
+)
+
+// The kernel checks the host of each request, so redirects are left to the app. There
+// is no proxy, as that would hide which address a name leads to.
 var fetcher = &http.Client{
 	Timeout:       30 * time.Second,
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	Transport: &http.Transport{
+		DialContext:           dialOut,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          mostFetch,
+		IdleConnTimeout:       time.Minute,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: time.Second,
+	},
 }
 
-const maxFetch = 1 << 20
+var fetching = make(chan struct{}, mostFetch)
+
+// dialOut connects for a fetch. Whoever owns a public name can make it lead to a private
+// address, and the app would reach what only this computer or this home should. So it
+// refuses that, unless the owner allowed a name or number that is plainly a private one.
+func dialOut(ctx context.Context, network, address string) (net.Conn, error) {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	return dialerFor(host).DialContext(ctx, network, address)
+}
+
+func dialerFor(host string) *net.Dialer {
+	d := &net.Dialer{Timeout: 10 * time.Second}
+	if !isHomeName(host) {
+		d.Control = func(_, address string, _ syscall.RawConn) error {
+			at, err := netip.ParseAddrPort(address)
+			if err != nil || isPrivate(at.Addr()) {
+				return fmt.Errorf("%s leads to a private address", host)
+			}
+			return nil
+		}
+	}
+	return d
+}
+
+// isHomeName is whether no stranger can say where a name leads.
+func isHomeName(host string) bool {
+	if _, err := netip.ParseAddr(host); err == nil {
+		return true
+	}
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	if !strings.Contains(host, ".") {
+		return true
+	}
+	for _, end := range []string{".local", ".lan", ".internal", ".home.arpa", ".localhost"} {
+		if strings.HasSuffix(host, end) {
+			return true
+		}
+	}
+	return false
+}
+
+var (
+	carrier = netip.MustParsePrefix("100.64.0.0/10") // shared by a provider's customers, or a private network laid over the internet
+	here    = netip.MustParsePrefix("0.0.0.0/8")
+)
+
+func isPrivate(a netip.Addr) bool {
+	a = a.Unmap()
+	return !a.IsGlobalUnicast() || a.IsPrivate() || carrier.Contains(a) || here.Contains(a)
+}
 
 func (n *Node) fetch(id int64, req webRequest) {
 	done := func(result core.Value) { n.submit(body(bodyFetchDone, core.Int(id), result)) }
@@ -172,7 +253,13 @@ func (n *Node) fetch(id int64, req webRequest) {
 		case <-ctx.Done():
 		}
 	}()
-	r, err := http.NewRequestWithContext(ctx, req.method, req.url, strings.NewReader(string(req.body)))
+	select {
+	case fetching <- struct{}{}:
+		defer func() { <-fetching }()
+	case <-ctx.Done():
+		return // the next start tells the app
+	}
+	r, err := http.NewRequestWithContext(ctx, req.method, req.url, strings.NewReader(req.body))
 	if err != nil {
 		done(bad(core.Tag(0)))
 		return
@@ -203,7 +290,8 @@ type peers struct {
 	done chan struct{}
 
 	mu    sync.Mutex
-	names map[string]*resolved // addresses with a host name in them
+	names map[string]*resolved     // addresses with a host name in them
+	known map[netip.Addr]time.Time // those we sent to, and when that was
 }
 
 type packet struct {
@@ -218,13 +306,23 @@ type resolved struct {
 }
 
 const (
-	maxPacket = 4096
+	maxPacket = 12 << 10 // only a long history of keys takes more than 1200 bytes
 	maxNames  = 1000
 
-	// A stranger's packets cost a disk write each, so there is a limit for one
-	// sender and one for all. Honest nodes stay far below both.
-	packetsPerSource = 400 // each second
+	// Each packet costs a disk write, so there are limits for one sender and for all,
+	// for each second. Honest nodes stay far below those for addresses we have sent to.
+	packetsPerSource = 400
 	packetsInAll     = 2000
+
+	// Anyone can send from an address that we do not know, or pretend to, and most of
+	// it is of no use. All that has to come through is a first greeting. These have
+	// limits of their own, so that they cannot take up those of the others.
+	strangePerSource = 20
+	strangeInAll     = 100
+	strangeBytes     = 64 << 10
+
+	knownFor  = 5 * time.Minute
+	mostKnown = 10_000
 )
 
 func newPeers(n *Node, address string) (*peers, error) {
@@ -237,7 +335,7 @@ func newPeers(n *Node, address string) (*peers, error) {
 		return nil, err
 	}
 	conn.SetReadBuffer(1 << 20) // more is better, but the default will do
-	p := &peers{conn: conn, out: make(chan packet, 1024), done: make(chan struct{}), names: map[string]*resolved{}}
+	p := &peers{conn: conn, out: make(chan packet, 1024), done: make(chan struct{}), names: map[string]*resolved{}, known: map[netip.Addr]time.Time{}}
 	go p.receive(n)
 	go p.write()
 	return p, nil
@@ -250,6 +348,7 @@ func (p *peers) stop() {
 
 func (p *peers) receive(n *Node) {
 	limit := limiter{perSource: packetsPerSource, inAll: packetsInAll}
+	strange := limiter{perSource: strangePerSource, inAll: strangeInAll, bytes: strangeBytes}
 	b := make([]byte, maxPacket+1)
 	for {
 		size, from, err := p.conn.ReadFromUDPAddrPort(b)
@@ -261,7 +360,14 @@ func (p *peers) receive(n *Node) {
 			continue
 		}
 		from = netip.AddrPortFrom(from.Addr().Unmap(), from.Port())
-		if size > maxPacket || !limit.allow(from.Addr(), time.Now()) {
+		now := time.Now()
+		if size > maxPacket {
+			continue
+		} else if p.knows(from.Addr(), now) {
+			if !limit.allow(from.Addr(), now, size) {
+				continue
+			}
+		} else if len(n.inputs) > cap(n.inputs)/2 || !strange.allow(from.Addr(), now, size) {
 			continue
 		}
 		packet := core.Bytes(b[:size])
@@ -273,18 +379,41 @@ func (p *peers) receive(n *Node) {
 	}
 }
 
-// limiter counts packets in each second.
+// remember notes that we sent to an address.
+func (p *peers) remember(to netip.Addr) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	if len(p.known) >= mostKnown {
+		maps.DeleteFunc(p.known, func(_ netip.Addr, at time.Time) bool { return now.Sub(at) > knownFor })
+		if len(p.known) >= mostKnown {
+			clear(p.known)
+		}
+	}
+	p.known[to.Unmap()] = now
+}
+
+func (p *peers) knows(from netip.Addr, now time.Time) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	at, ok := p.known[from]
+	return ok && now.Sub(at) <= knownFor
+}
+
+// limiter counts packets or requests in each second.
 type limiter struct {
 	perSource, inAll int
+	bytes            int // in all; 0 for no limit
 
 	second int64
 	all    int
+	size   int
 	from   map[netip.Addr]int
 }
 
-func (l *limiter) allow(from netip.Addr, now time.Time) bool {
+func (l *limiter) allow(from netip.Addr, now time.Time, size int) bool {
 	if s := now.Unix(); s != l.second {
-		l.second, l.all, l.from = s, 0, map[netip.Addr]int{}
+		l.second, l.all, l.size, l.from = s, 0, 0, map[netip.Addr]int{}
 	}
 	if from.Is6() {
 		// One subscriber has at least a whole /64.
@@ -292,10 +421,11 @@ func (l *limiter) allow(from netip.Addr, now time.Time) bool {
 			from = prefix.Addr()
 		}
 	}
-	if l.all >= l.inAll || l.from[from] >= l.perSource {
+	if l.all >= l.inAll || l.from[from] >= l.perSource || l.bytes > 0 && l.size+size > l.bytes {
 		return false
 	}
 	l.all++
+	l.size += size
 	l.from[from]++
 	return true
 }
@@ -306,6 +436,7 @@ func (p *peers) write() {
 		case <-p.done:
 			return
 		case out := <-p.out:
+			p.remember(out.to.Addr())
 			p.conn.WriteToUDPAddrPort(out.data, out.to)
 		}
 	}

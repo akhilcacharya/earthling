@@ -229,6 +229,87 @@ toHex bytes =
 fromHex : String -> Maybe Bytes
 fromHex text =
     let
+        size =
+            Core.length (fromString text)
+    in
+    if modBy 2 size == 1 then
+        Nothing
+
+    else if size < 256 then
+        shortFromHex text
+
+    else
+        longFromHex text
+
+
+{-| Reads 128 digits at a time, each a byte of one long number, so that an invitation
+or a recovery key with much in it stays cheap. For a few digits this costs more.
+-}
+longFromHex : String -> Maybe Bytes
+longFromHex text =
+    let
+        full =
+            2 ^ 1024 - 1
+
+        -- A 1 in each of 128 bytes.
+        ones =
+            full // 255
+
+        lowHalves =
+            15 * ones
+
+        zeros =
+            48 * ones
+
+        -- The low half of each piece of 2 * n bits.
+        low n =
+            full // (2 ^ n + 1)
+
+        packing =
+            List.map (\n -> ( -n // 2, low n )) [ 8, 16, 32, 64, 128, 256, 512 ]
+
+        pack ( by, mask ) x =
+            Core.and (Core.or x (Core.shift x by)) mask
+
+        go source from done =
+            if from == Core.length source then
+                Just (concat (List.reverse done))
+
+            else
+                let
+                    digits =
+                        Core.tonumber (Core.slice source from (from + 128))
+
+                    letters =
+                        Core.and (Core.shift digits -6) ones
+
+                    -- The value of each digit: a letter has 1 for A in its low half.
+                    values =
+                        Core.and digits lowHalves + 9 * letters
+
+                    -- What the digits must have been, in small letters.
+                    expected =
+                        values + zeros + 39 * Core.and (Core.shift (values + 6 * ones) -4) ones
+                in
+                if Core.or digits (32 * letters) == expected && Core.and values (240 * ones) == 0 then
+                    -- With a 1 in front, no zeros at the start get lost.
+                    go source (from + 128) (Core.slice (Core.tobytes (2 ^ 512 + List.foldl pack values packing)) 1 65 :: done)
+
+                else
+                    Nothing
+
+        missing =
+            modBy 128 -(Core.length (fromString text))
+    in
+    Core.slice (Core.tobytes zeros) 0 missing ++ fromString text
+        |> (\source -> go source 0 [])
+        |> Maybe.map (dropLeft (missing // 2))
+
+
+{-| One digit at a time. -}
+shortFromHex : String -> Maybe Bytes
+shortFromHex text =
+    let
         source =
             fromString text
 
@@ -266,8 +347,4 @@ fromHex text =
                 else
                     go (i + 2) (high * 16 + low :: done)
     in
-    if modBy 2 size == 1 then
-        Nothing
-
-    else
-        go 0 []
+    go 0 []

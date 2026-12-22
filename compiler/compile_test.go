@@ -194,6 +194,19 @@ main = pairUp 1`, list("1", "1")},
     ) of
         2 -> "yes"
         _ -> "no"`, `"yes"`},
+		// A field that both records share may hold more of the records themselves.
+		{`inner p = p.pos
+deep q = q.pos.pos + q.pos.tag
+twice p = inner (inner p)
+both w = ( twice w, deep w )
+main = both { pos = { pos = 7, tag = 3 }, tag = 5 }`, "(tag 0 7 10)"},
+		// A type that is written down counts within the group too.
+		{`same : a -> a
+same x = if 1 == 1 then x else other x
+other y = same y
+main = ( other 1, other "a" )`, `(tag 0 1 "a")`},
+		{`type T = Élan | B
+main = [ ( Élan, { é = 1 }.é ), ( B, { 文 = 2 }.文 ) ]`, list("(tag 0 (tag 0) 1)", "(tag 0 (tag 1) 2)")},
 	}
 	for _, tt := range tests {
 		got, err := value(t, lists+"\n"+tt.src)
@@ -291,6 +304,11 @@ func TestMistakes(t *testing.T) {
 		{"f : { a : Int } -> Int\nf { b } = 1", "This pattern is for"},
 		{"f : Int", "no definition after it"},
 		{"\tmain = 1", "tab"},
+		{"f : { age : Int } -> { age : Int }\nf r = { r | age = \"x\" }", "This value is `String`, but the field `age` is `Int`."},
+		{"f : Int -> Int\nf \"a\" = 1", "This pattern is for `String`, but the type of `f` says `Int`."},
+		{"type W = W Int\nf w = case w of\n  W \"a\" -> 1\n  _ -> 2", "This pattern is for `String`, but `W` holds `Int` here."},
+		{"both w = ( twice w, deep w )\ninner p = p.pos\ndeep q = q.pos.pos + q.pos.tag\ntwice p = inner (inner p)\nmain = both { pos = { pos = 7, tag = \"a\" }, tag = 5 }", "The 1st argument to `both`"},
+		{"x : Int\nx = f 1\nf n = x", "defined in terms of itself"},
 	}
 	for _, tt := range tests {
 		_, err := Compile(tt.src)

@@ -1,8 +1,13 @@
-module Value exposing (Value(..), field, fromBytes, fromBytesWithin, toBytes)
+module Value exposing (Value(..), field, fromBytes, fromBytesWithin, pairs, toBytes)
 
 {-| Plain data, the shape everything takes when it crosses a boundary: saved
 state, messages between apps, messages between nodes and messages to the browser.
+
+`VTable` is a table too large to load at once, as a `BigDict` is saved. It stays within
+one node. Where it has to be written out it becomes a list of pairs.
 -}
+
+import Table exposing (Table)
 
 
 type Value
@@ -12,6 +17,7 @@ type Value
     | VList (List Value)
     | VRecord (List ( String, Value ))
     | VVariant String (List Value)
+    | VTable (Table Value Value)
 
 
 field : String -> Value -> Maybe Value
@@ -77,6 +83,15 @@ write value before =
 
         VVariant name values ->
             List.foldl write (start 4 (List.length values) :: writeRaw 6 (String.toBytes name) before) values
+
+        VTable table ->
+            write (pairs table) before
+
+
+{-| A table as a list of pairs. -}
+pairs : Table Value Value -> Value
+pairs table =
+    VList (List.reverse (Table.foldl (\k v done -> VList [ k, v ] :: done) [] table))
 
 
 writeRaw : Int -> Bytes -> List Bytes -> List Bytes

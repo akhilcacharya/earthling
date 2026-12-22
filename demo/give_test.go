@@ -130,7 +130,7 @@ func TestGive(t *testing.T) {
 	shows(bl, "Bread")
 
 	// It is his now, whether her node is there or not.
-	stopped := ana.now()
+	stopped := ana.settled()
 	ana.stop()
 	if err := sameAfterReplay(ana.dir, stopped); err != nil {
 		t.Error(err)

@@ -26,14 +26,16 @@ const usage = `usage:
   earthling run <dir>                      run it
   earthling replay <dir>                   rebuild it from its log and compare hashes
   earthling sweep <dir>                    delete boxes nothing refers to; stop it first
+  earthling repair <dir>                   cut a damaged log off before the damage
 
   earthling build <file.earth> <out.pkg>   compile a package
   earthling eval <file.earth> <name>       show the value and type of a definition
 
 These need the node to be running. A package can also be a source file.
-  earthling install <dir> <package>        install an app; see --name and --grant
+  earthling install <dir> <package>        install an app; see --name, --grant and --restore
   earthling upgrade <dir> <name> <package>
-  earthling remove <dir> <name>
+  earthling remove <dir> <name>            what it saved is kept
+  earthling purge <dir> [name]             delete that; without a name, list it
   earthling replace-kernel <dir> [package] without a package, use the built-in kernel
   earthling set-budget <dir> <units>
   earthling status <dir>
@@ -98,7 +100,7 @@ func run(command string, args []string) error {
 	var opt node.Options
 	var kernel, name string
 	var grants list
-	var console, careful bool
+	var console, careful, restore bool
 	switch command {
 	case "build":
 		flags.BoolVar(&careful, "careful", false, "give up if it takes much time or memory, as when the source is a stranger's")
@@ -113,6 +115,7 @@ func run(command string, args []string) error {
 	case "install":
 		flags.StringVar(&name, "name", "", "name for the app, if not that of its module")
 		flags.Var(&grants, "grant", `something the app may do, such as Timers or "WebFetch localhost"; repeat for more`)
+		flags.BoolVar(&restore, "restore", false, "carry on with what a removed app of this name had saved")
 	}
 	// Allow flags after the other arguments too.
 	var rest []string
@@ -133,7 +136,7 @@ func run(command string, args []string) error {
 		return nil
 	}
 	send := func(cmd node.Command, pkg string) error {
-		if pkg != "" {
+		if cmd.Do == "install" || cmd.Do == "restore" || cmd.Do == "upgrade" {
 			p, err := node.LoadPackage(pkg)
 			if err != nil {
 				return err
@@ -207,6 +210,9 @@ func run(command string, args []string) error {
 			return err
 		}
 		fmt.Printf("event %d\nhash  %x\ncost  %d\n", r.Events, r.Hash, r.Cost)
+		if r.From > 0 {
+			fmt.Printf("started from event %d, where core version %d took over\n", r.From, core.Version)
+		}
 		if r.SnapshotAt > 0 {
 			if !r.SnapshotMatch {
 				return fmt.Errorf("the state after event %d is not the one the node saved", r.SnapshotAt)
@@ -223,6 +229,20 @@ func run(command string, args []string) error {
 			return err
 		}
 		fmt.Printf("Deleted %d boxes.\n", deleted)
+		return nil
+	case "repair":
+		if err := need(1, 1); err != nil {
+			return err
+		}
+		last, cut, err := node.Repair(rest[0])
+		if err != nil {
+			return err
+		}
+		if cut == 0 {
+			fmt.Printf("There is no damage. The last event is %d.\n", last)
+		} else {
+			fmt.Printf("Cut %d bytes off the log. The last event is now %d. What was cut is in %s, in files that end in .cut.\n", cut, last, filepath.Join(rest[0], "log"))
+		}
 		return nil
 	case "build":
 		if err := need(2, 2); err != nil {
@@ -245,6 +265,9 @@ func run(command string, args []string) error {
 		if err := need(2, 2); err != nil {
 			return err
 		}
+		if restore {
+			command = "restore"
+		}
 		return send(node.Command{Do: command, Name: name, Grants: grants}, rest[1])
 	case "upgrade":
 		if err := need(3, 3); err != nil {
@@ -254,6 +277,16 @@ func run(command string, args []string) error {
 	case "remove":
 		if err := need(2, 2); err != nil {
 			return err
+		}
+		return send(node.Command{Do: command, Name: rest[1]}, "")
+	case "purge":
+		if err := need(1, 2); err != nil {
+			return err
+		}
+		if len(rest) == 1 {
+			rest = append(rest, "")
+		} else if rest[1] == "" {
+			return errUsage
 		}
 		return send(node.Command{Do: command, Name: rest[1]}, "")
 	case "replace-kernel":

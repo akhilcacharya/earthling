@@ -59,7 +59,8 @@ type instance struct {
 }
 
 // loadApp compiles an app from this folder.
-func loadApp(t *testing.T, module string) *program {
+// loadApp compiles an app. Pairs of old and new text change its source first.
+func loadApp(t *testing.T, module string, changes ...string) *program {
 	t.Helper()
 	src := fmt.Sprintf(`module Harness exposing (reload, start)
 
@@ -77,7 +78,16 @@ reload saved =
 `, module)
 	p, err := compiler.CompileWith(src, func(name string) (string, bool) {
 		src, err := os.ReadFile(name + ".earth")
-		return string(src), err == nil
+		out := string(src)
+		if name == module {
+			for i := 0; i < len(changes); i += 2 {
+				if strings.Count(out, changes[i]) != 1 {
+					t.Fatalf("%q is not in %s once", changes[i], module)
+				}
+				out = strings.Replace(out, changes[i], changes[i+1], 1)
+			}
+		}
+		return out, err == nil
 	})
 	if err != nil {
 		t.Fatal(err)

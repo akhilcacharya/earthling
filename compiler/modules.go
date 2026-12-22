@@ -4,6 +4,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/akhilcacharya/earthling/std"
 )
@@ -147,6 +149,10 @@ func (l *loader) load(name, src string, isStd bool) *module {
 		m.name = name
 	} else if m.name != name && name != "Main" {
 		fail(Pos{1, 1}, "This file holds the module `%s`, but I expected `%s`.", m.name, name)
+	}
+	// The core's own operations go by names that start like this.
+	if !isStd && (m.name == "Core" || strings.HasPrefix(m.name, "Core.")) {
+		fail(Pos{1, 1}, "A module may not be called `%s`. Pick another name.", m.name)
 	}
 	m.exported = m.exports() // before names become full ones
 	newResolver(m, l).module()
@@ -401,11 +407,11 @@ func (r *resolver) expr(e expr) {
 	}
 	switch e := e.(type) {
 	case *nameExpr:
-		first := e.name[strings.LastIndexByte(e.name, '.')+1]
+		first, _ := utf8.DecodeRuneInString(short(e.name))
 		switch {
 		case r.local[e.name] || e.name == "halt" && r.values["halt"] == nil:
 		case r.m.std && strings.HasPrefix(e.name, "Core."):
-		case first >= 'A' && first <= 'Z':
+		case unicode.IsUpper(first):
 			e.name = r.constructor(e.pos, e.name)
 		default:
 			e.name = r.find(e.pos, r.values, e.name, "anything")

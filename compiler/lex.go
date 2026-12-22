@@ -209,7 +209,7 @@ func lex(src string) []token {
 			add(symbol, take(1))
 		case c == '_':
 			add(symbol, take(1))
-		case c == '.' && len(src) > 1 && unicode.IsLower(rune(src[1])):
+		case c == '.' && len(src) > 1 && startsField(src[1:]):
 			take(1)
 			name := take(while(0, func(c rune) bool { return unicode.IsLetter(c) || unicode.IsDigit(c) || c == '_' }))
 			k := accessor
@@ -235,6 +235,12 @@ func lex(src string) []token {
 		afterSpace = space
 	}
 	return append(out, token{kind: end, pos: pos})
+}
+
+// startsField says whether what follows a dot is the name of a field.
+func startsField(s string) bool {
+	c, _ := utf8.DecodeRuneInString(s)
+	return unicode.IsLetter(c) && !unicode.IsUpper(c)
 }
 
 func escape(src string, at Pos, take func(int) string) rune {

@@ -1,0 +1,286 @@
+module Table exposing (Table(..), empty, find, foldl, fromSorted, insert, map, remove, sample)
+
+{-| The tree inside a `BigDict`. Its nodes are boxes, so a lookup loads only the ones
+it passes through. It knows nothing of its keys: whoever uses it gives a function that
+says how a key compares to the one that is wanted.
+-}
+
+
+{-| Leaves hold values in order of key. A branch has each part with the smallest key
+inside it.
+-}
+type Table k v
+    = Leaf (List ( k, v ))
+    | Branch (List ( k, Box (Table k v) ))
+
+
+{-| The most entries in one node. -}
+widest : Int
+widest =
+    16
+
+
+empty : Table k v
+empty =
+    Leaf []
+
+
+{-| The last part whose key is no larger than the one wanted. -}
+inside : (k -> Order) -> List ( k, a ) -> Maybe a
+inside order parts =
+    case parts of
+        [] ->
+            Nothing
+
+        [ ( _, only ) ] ->
+            Just only
+
+        ( _, this ) :: (( next, _ ) :: _ as rest) ->
+            if order next == GT then
+                Just this
+
+            else
+                inside order rest
+
+
+find : (k -> Order) -> Table k v -> Maybe v
+find order table =
+    case table of
+        Branch parts ->
+            Maybe.andThen (\box -> find order (Box.get box)) (inside order parts)
+
+        Leaf entries ->
+            let
+                look left =
+                    case left of
+                        [] ->
+                            Nothing
+
+                        ( k, v ) :: rest ->
+                            case order k of
+                                LT ->
+                                    look rest
+
+                                EQ ->
+                                    Just v
+
+                                GT ->
+                                    Nothing
+            in
+            look entries
+
+
+insert : (k -> Order) -> k -> v -> Table k v -> Table k v
+insert order key value table =
+    case grow order key value table of
+        [ one ] ->
+            one
+
+        parts ->
+            Branch (List.map entry parts)
+
+
+{-| A node as its parent lists it. -}
+entry : Table k v -> ( k, Box (Table k v) )
+entry part =
+    ( smallest part, Box.put part )
+
+
+smallest : Table k v -> k
+smallest table =
+    case table of
+        Leaf (( k, _ ) :: _) ->
+            k
+
+        Branch (( k, _ ) :: _) ->
+            k
+
+        _ ->
+            halt "an empty node has no smallest key"
+
+
+{-| Insert, giving two nodes if one would be too wide. -}
+grow : (k -> Order) -> k -> v -> Table k v -> List (Table k v)
+grow order key value table =
+    case table of
+        Leaf entries ->
+            let
+                place left =
+                    case left of
+                        [] ->
+                            [ ( key, value ) ]
+
+                        ( k, v ) :: rest ->
+                            case order k of
+                                GT ->
+                                    ( key, value ) :: left
+
+                                EQ ->
+                                    ( key, value ) :: rest
+
+                                LT ->
+                                    ( k, v ) :: place rest
+            in
+            List.map Leaf (halves (place entries))
+
+        Branch parts ->
+            let
+                place left =
+                    case left of
+                        [] ->
+                            []
+
+                        [ ( _, only ) ] ->
+                            List.map entry (grow order key value (Box.get only))
+
+                        ( k, this ) :: (( next, _ ) :: _ as rest) ->
+                            if order next == GT then
+                                List.map entry (grow order key value (Box.get this)) ++ rest
+
+                            else
+                                ( k, this ) :: place rest
+            in
+            List.map Branch (halves (place parts))
+
+
+halves : List a -> List (List a)
+halves entries =
+    let
+        size =
+            List.length entries
+    in
+    if size <= widest then
+        [ entries ]
+
+    else
+        [ List.take (size // 2) entries, List.drop (size // 2) entries ]
+
+
+remove : (k -> Order) -> Table k v -> Table k v
+remove order table =
+    case table of
+        Leaf entries ->
+            Leaf (List.filter (\( k, _ ) -> order k /= EQ) entries)
+
+        Branch parts ->
+            let
+                shrink part =
+                    case remove order (Box.get part) of
+                        Leaf [] ->
+                            []
+
+                        Branch [] ->
+                            []
+
+                        less ->
+                            [ entry less ]
+
+                place left =
+                    case left of
+                        [] ->
+                            []
+
+                        [ ( _, only ) ] ->
+                            shrink only
+
+                        ( k, this ) :: (( next, _ ) :: _ as rest) ->
+                            if order next == GT then
+                                shrink this ++ rest
+
+                            else
+                                ( k, this ) :: place rest
+            in
+            case place parts of
+                [] ->
+                    empty
+
+                [ ( _, only ) ] ->
+                    Box.get only
+
+                fewer ->
+                    Branch fewer
+
+
+foldl : (k -> v -> b -> b) -> b -> Table k v -> b
+foldl f start table =
+    case table of
+        Leaf entries ->
+            List.foldl (\( k, v ) done -> f k v done) start entries
+
+        Branch parts ->
+            List.foldl (\( _, box ) done -> foldl f done (Box.get box)) start parts
+
+
+{-| Change every key and value. The new keys must be in the same order. -}
+map : (a -> k) -> (b -> v) -> Table a b -> Table k v
+map key value table =
+    case table of
+        Leaf entries ->
+            Leaf (List.map (\( k, v ) -> ( key k, value v )) entries)
+
+        Branch parts ->
+            Branch (List.map (\( k, box ) -> ( key k, Box.put (map key value (Box.get box)) )) parts)
+
+
+{-| Build a table from entries that are in order, with some room in each node. -}
+fromSorted : List ( k, v ) -> Table k v
+fromSorted entries =
+    let
+        cut items =
+            case items of
+                [] ->
+                    []
+
+                _ ->
+                    List.take 12 items :: cut (List.drop 12 items)
+
+        join tables =
+            case tables of
+                [] ->
+                    empty
+
+                [ one ] ->
+                    one
+
+                many ->
+                    join (List.map Branch (cut (List.map entry many)))
+    in
+    join (List.map Leaf (cut entries))
+
+
+{-| The entries of up to so many leaves, spread evenly over the table. -}
+sample : Int -> Table k v -> List ( k, v )
+sample most table =
+    case table of
+        Leaf entries ->
+            entries
+
+        Branch parts ->
+            let
+                size =
+                    List.length parts
+
+                chosen =
+                    if most >= size then
+                        parts
+
+                    else if most <= 1 then
+                        List.take 1 (List.drop (size // 2) parts)
+
+                    else
+                        spread 0 0 parts
+
+                -- Of `most` places from the first to the last, `i` is the next.
+                spread i at left =
+                    case left of
+                        [] ->
+                            []
+
+                        part :: rest ->
+                            if at == i * (size - 1) // (most - 1) then
+                                part :: spread (i + 1) (at + 1) rest
+
+                            else
+                                spread i (at + 1) rest
+            in
+            List.concatMap (\( _, box ) -> sample (most // size) (Box.get box)) chosen

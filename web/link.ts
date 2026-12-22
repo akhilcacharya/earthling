@@ -60,6 +60,8 @@ export class Link {
   private sent = new Map<number, Happening>();
   private nextNotice = 1;
   private clicked = ""; // the target of the last click
+  private next: string | null = null; // the app to go to once this one has had everything
+  private hurry: ReturnType<typeof setTimeout> | undefined;
 
   subscribe = (f: () => void) => {
     this.listeners.add(f);
@@ -77,13 +79,39 @@ export class Link {
     this.socket = socket;
     socket.onmessage = (e) => this.receive(JSON.parse(e.data));
     socket.onclose = () => {
+      // Only the event for the present screen had no answer yet. It may have arrived, so
+      // typing is sent again, which does no harm twice, and a click is not.
+      const lost = this.sent.get(this.state.version);
       this.sent.clear();
+      if (lost?.kind === "input") this.queue.unshift(lost);
+      else if (lost) this.notice("The connection broke during your click. Look whether it was done.");
       this.set({ connected: false });
       setTimeout(() => this.connect(), 1000);
     };
   }
 
+  // open goes to an app. What was typed and clicked in the one before still goes out
+  // first, unless that takes too long.
   open(app: string) {
+    clearTimeout(this.hurry);
+    this.next = null;
+    if (app === this.state.app) return;
+    if (this.state.connected && this.unfinished()) {
+      this.next = app;
+      this.hurry = setTimeout(() => {
+        this.notice("Your last change may not have been saved.");
+        this.go(app);
+      }, 2000);
+    } else this.go(app);
+  }
+
+  private unfinished() {
+    return this.state.view !== null && (this.queue.length > 0 || this.sent.has(this.state.version));
+  }
+
+  private go(app: string) {
+    clearTimeout(this.hurry);
+    this.next = null;
     this.queue = [];
     this.sent.clear();
     this.set({ app, view: null, version: 0 });
@@ -145,9 +173,16 @@ export class Link {
       this.sent.set(version, next);
       this.send({ app, version, handler, value: next.value });
     }
+    if (this.next !== null && !this.unfinished()) this.go(this.next);
   }
 
-  private receive(m: { apps?: string[]; app?: string; version?: number; view?: View; stale?: number; notices?: string[] }) {
+  private receive(m: { failed?: boolean; apps?: string[]; app?: string; version?: number; view?: View; stale?: number; notices?: string[] }) {
+    if (m.failed) {
+      this.sent.delete(this.state.version);
+      this.notice("The node could not do that. Nothing was changed.");
+      this.flush();
+      return;
+    }
     if (m.apps) {
       const wanted = decodeURIComponent(location.hash.slice(1)) || this.state.app;
       const app = m.apps.find((a) => a === wanted) ?? m.apps[0] ?? null;
@@ -155,7 +190,9 @@ export class Link {
       // Do not go on naming one that is gone, or its link would do nothing once it is back.
       if (location.hash && app !== null && app !== wanted) location.hash = encodeURIComponent(app);
       this.set({ connected: true, apps: m.apps });
-      if (app !== this.state.app || fresh) app ? this.open(app) : this.set({ app: null, view: null });
+      if (app === null) this.set({ app, view: null });
+      else if (app !== this.state.app) this.go(app);
+      else if (fresh) this.send({ open: app }); // what is on the screen and on its way stays
       return;
     }
     if (m.app !== this.state.app || m.version === undefined) return;

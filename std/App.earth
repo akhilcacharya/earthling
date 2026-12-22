@@ -81,12 +81,17 @@ type Grant
     | GiveApps
 
 
+{-| `Restore` installs an app that carries on with what a removed one of that name left
+behind. `Purge` deletes that, and with an empty name it says what there is.
+-}
 type Command
     = Install Name (Box Package) (List Grant)
     | Upgrade Name (Box Package)
     | Remove Name
     | ReplaceKernel (Box Package)
     | SetBudget Int
+    | Purge Name
+    | Restore Name (Box Package) (List Grant)
 
 
 {-| An installed app, for one that gives apps to others. `whyNot` says why this one

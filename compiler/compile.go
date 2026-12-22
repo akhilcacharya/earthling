@@ -191,7 +191,7 @@ func (g *generator) run(d *valueDecl, e named.Expr) {
 
 func (g *generator) define(decls []*valueDecl) {
 	g.enterAll(decls)
-	for _, group := range sortDecls(decls) {
+	for _, group := range sortDecls(decls, false) {
 		if len(group[0].args) == 0 {
 			g.run(group[0], g.expr(group[0].body))
 			delete(g.scope, group[0].name)
@@ -233,10 +233,14 @@ func (g *generator) leave(names []string) {
 }
 
 // sortDecls puts definitions in an order where each comes after those it uses, with
-// functions that use each other in one group (Tarjan's algorithm).
-func sortDecls(decls []*valueDecl) [][]*valueDecl {
+// functions that use each other in one group (Tarjan's algorithm). With typed, those
+// that have a type written down do not hold others in their group.
+func sortDecls(decls []*valueDecl, typed bool) [][]*valueDecl {
 	owner := map[string]int{}
 	for i, d := range decls {
+		if typed && d.declared != nil {
+			continue
+		}
 		for _, n := range declared(d) {
 			owner[n] = i
 		}
@@ -601,7 +605,7 @@ func (g *generator) name(e *nameExpr) named.Expr {
 
 func (g *generator) let(e *letExpr) named.Expr {
 	g.enterAll(e.decls)
-	groups := sortDecls(e.decls)
+	groups := sortDecls(e.decls, false)
 	// Build from the inside out, but generate in order.
 	var wrap []func(named.Expr) named.Expr
 	for _, group := range groups {

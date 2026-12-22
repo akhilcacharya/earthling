@@ -170,6 +170,15 @@ func TestCost(t *testing.T) {
 		{`(shift 1 1024)`, 7}, // 1 + 128 bytes is 3 units
 		{`(attempt 9 (fn (u) 1))`, 1 + 1 + 2 + 1 + 1},
 		{`(attempt 9 (fn (u) ((fn f (n) (f n)) 0)))`, 5 + 9}, // the whole inner budget
+		// Copying 8 values costs 1: into a function, out of it when it runs, and out of
+		// a tag. Copying 7 costs nothing.
+		{`(match (tag 0 1 2 3 4 5 6 7) ((tag 0 a b c d e f g) (fn (x) a)))`, 1 + 9 + 2},
+		{`(match (tag 0 1 2 3 4 5 6 7 8) ((tag 0 a b c d e f g h) (fn (x) a)))`, 1 + 10 + 1 + 2},
+		{`(match (tag 0 1 2 3 4 5 6 7 8) ((tag 0 a b c d e f g h) (fn (x) (tag 0 a b c d e f g h))))`, 1 + 10 + 1 + 2 + 1},
+		{`(match (tag 0 1 2 3 4 5 6 7 8) ((tag 0 a b c d e f g h) ((fn (x) (tag 0 a b c d e f g h)) 0)))`, 1 + 10 + 1 + 1 + 3 + 1 + 1 + 10},
+		{`(((fn (a b c d e f g h i j) 1) 1 2 3 4 5 6 7 8) 9)`, 1 + 1 + 2 + 8 + 1 + 1 + 1 + 1}, // still one short
+		{`(shared "` + k[:32] + `" "` + k[:32] + `")`, 1 + 2 + 1 + 1000 + 1},
+		{`(signpublic "` + k[:32] + `")`, 1 + 1 + 1 + 1000 + 1},
 	}
 	for _, tt := range tests {
 		_, cost, err := eval(t, tt.src, plenty)

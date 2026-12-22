@@ -74,7 +74,7 @@ func headersValue(hs []header) core.Value {
 type webRequest struct {
 	method, url string
 	headers     []header
-	body        []byte
+	body        string
 }
 
 func (r webRequest) value() core.Value {
@@ -95,12 +95,35 @@ func (r webResponse) value() core.Value {
 func clean(s string) string { return strings.ToValidUTF8(s, "\uFFFD") }
 
 // reader takes values apart. The first thing out of place is kept as err.
-type reader struct{ err error }
+type reader struct {
+	err  error
+	room int // how many more bytes of JSON to make
+}
+
+const (
+	maxScreen  = 8 << 20
+	valueBytes = 8 // the least that a part of a screen counts for
+)
+
+var errTooLarge = errors.New("this is too large to send")
 
 func (r *reader) fail(what string, v core.Value) {
 	if r.err == nil {
-		r.err = fmt.Errorf("expected %s, found %s", what, core.Show(v))
+		r.err = fmt.Errorf("expected %s, found %s", what, brief(v))
 	}
+}
+
+// brief describes a value of any size in a few words.
+func brief(v core.Value) string {
+	switch v := v.(type) {
+	case *core.Tagged:
+		return fmt.Sprintf("tag %d with %d fields", v.Tag, len(v.Fields))
+	case core.Bytes:
+		return fmt.Sprintf("%d bytes", len(v))
+	case core.Number:
+		return "a number"
+	}
+	return fmt.Sprintf("%T", v)
 }
 
 func (r *reader) tagged(v core.Value, fields int) []core.Value {
@@ -155,7 +178,7 @@ func (r *reader) headers(v core.Value) []header {
 
 func (r *reader) request(v core.Value) webRequest {
 	f := r.tagged(v, 4)
-	return webRequest{r.text(f[2]), r.text(f[3]), r.headers(f[1]), []byte(r.text(f[0]))}
+	return webRequest{r.text(f[2]), r.text(f[3]), r.headers(f[1]), r.text(f[0])}
 }
 
 func (r *reader) response(v core.Value) webResponse {
@@ -163,9 +186,40 @@ func (r *reader) response(v core.Value) webResponse {
 	return webResponse{int(r.int(f[1])), r.headers(f[0]), r.text(f[2])}
 }
 
+// use takes from the room for JSON.
+func (r *reader) use(bytes int) {
+	if r.room -= bytes + valueBytes; r.room < 0 && r.err == nil {
+		r.err = errTooLarge
+	}
+}
+
+// message turns what goes to a browser into JSON. A small value may hold one part very
+// many times, so a screen that would come out too large is left out.
+func (r *reader) message(v core.Value) any {
+	r.room = maxScreen
+	out := r.json(v)
+	if r.err != errTooLarge {
+		return out
+	}
+	r.err, r.room = nil, maxScreen
+	fields := map[string]any{}
+	for _, f := range r.list(r.tagged(v, 1)[0]) {
+		pair := r.tagged(f, 2)
+		if name := r.text(pair[0]); name == "view" {
+			fields[name] = "This screen is too large to show."
+		} else {
+			fields[name] = r.json(pair[1])
+		}
+	}
+	return fields
+}
+
 // json turns a Value from std/Value.earth into JSON, the same way that
-// std/Json.earth does.
+// std/Json.earth does. It stops once there is no room for more.
 func (r *reader) json(v core.Value) any {
+	if r.use(0); r.err != nil {
+		return nil
+	}
 	t, isTagged := v.(*core.Tagged)
 	if !isTagged || len(t.Fields) == 0 {
 		r.fail("a Value", v)
@@ -174,26 +228,42 @@ func (r *reader) json(v core.Value) any {
 	list := func(v core.Value) []any {
 		out := []any{}
 		for _, item := range r.list(v) {
-			out = append(out, r.json(item))
+			if out = append(out, r.json(item)); r.err != nil {
+				break
+			}
 		}
 		return out
 	}
 	switch t.Tag {
 	case 0:
 		if n, ok := t.Fields[0].(core.Number); ok {
+			// Writing out a long number takes a while.
+			if r.use(n.Int.BitLen() / 3); r.err != nil {
+				return nil
+			}
 			return json.Number(n.Int.String())
 		}
 	case 1:
-		return fmt.Sprintf("%x", r.text(t.Fields[0]))
+		data := r.text(t.Fields[0])
+		if r.use(2 * len(data)); r.err != nil {
+			return nil
+		}
+		return fmt.Sprintf("%x", data)
 	case 2:
-		return r.text(t.Fields[0])
+		words := r.text(t.Fields[0])
+		r.use(len(words))
+		return words
 	case 3:
 		return list(t.Fields[0])
 	case 4:
 		out := map[string]any{}
 		for _, f := range r.list(t.Fields[0]) {
 			pair := r.tagged(f, 2)
-			out[r.text(pair[0])] = r.json(pair[1])
+			name := r.text(pair[0])
+			r.use(len(name))
+			if out[name] = r.json(pair[1]); r.err != nil {
+				break
+			}
 		}
 		return out
 	case 5:
@@ -201,6 +271,7 @@ func (r *reader) json(v core.Value) any {
 			break
 		}
 		name, args := r.text(t.Fields[0]), list(t.Fields[1])
+		r.use(len(name))
 		switch {
 		case name == "True" && len(args) == 0:
 			return true

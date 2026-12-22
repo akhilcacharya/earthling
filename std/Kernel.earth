@@ -43,7 +43,7 @@ type alias State =
     , timers : Dict Int Alarm
     , waiting : Dict Int Waiting
     , sockets : Dict Int Name
-    , removed : Dict Name Value
+    , removed : Dict Name (Box Value)
     , nextId : Int
     , budget : Int
     , proposals : List Pending
@@ -112,6 +112,7 @@ type alias Progress =
     , touched : Set Name
     , notices : List ( Name, String )
     , runs : Int
+    , refusals : Int
     }
 
 
@@ -143,7 +144,7 @@ step : State -> Event -> ( Machine, List Driver.Effect )
 step state event =
     let
         begin =
-            { state = state, effects = [], touched = Set.empty, notices = [], runs = 0 }
+            { state = state, effects = [], touched = Set.empty, notices = [], runs = 0, refusals = 0 }
     in
     case event.body of
         Commanded id (ReplaceKernel box) ->
@@ -173,7 +174,12 @@ handle event progress =
         TimerFired id ->
             case Dict.get id state.timers of
                 Just alarm ->
-                    work event [ Give alarm.app (Timer alarm.label) ] { progress | state = { state | timers = Dict.remove id state.timers } }
+                    if alarm.app == "" then
+                        -- Its id is the first that was free at the last start.
+                        answerLost id event progress
+
+                    else
+                        work event [ Give alarm.app (Timer alarm.label) ] { progress | state = { state | timers = Dict.remove id state.timers } }
 
                 Nothing ->
                     progress
@@ -259,13 +265,16 @@ reboot event progress =
         state =
             progress.state
 
-        lost ( _, waiting ) =
+        isFetch _ waiting =
             case waiting of
-                ForFetch app label ->
-                    Just (Give app (Fetched label (Err (NoAnswer "the node restarted"))))
+                ForFetch _ _ ->
+                    True
 
                 ForRequest _ ->
-                    Nothing
+                    False
+
+        timers =
+            Dict.filter (\_ alarm -> alarm.app /= "") state.timers
 
         set ( id, alarm ) =
             Driver.SetTimer id alarm.at
@@ -278,12 +287,58 @@ reboot event progress =
                 Nothing ->
                     []
     in
-    work event
-        (awake ++ List.filterMap lost (Dict.toList state.waiting))
-        { progress
-            | state = { state | sockets = Dict.empty, waiting = Dict.empty }
-            , effects = List.map set (Dict.toList state.timers) ++ List.filterMap buildAgain state.proposals
-        }
+    { progress
+        | state =
+            { state
+                | sockets = Dict.empty
+                , waiting = Dict.filter isFetch state.waiting
+                , timers = timers
+                , nextId = state.nextId + 1
+            }
+        , effects = List.map set (Dict.toList timers) ++ List.filterMap buildAgain state.proposals
+    }
+        |> work event awake
+        |> answerLost state.nextId event
+
+
+{-| Tell apps about fetches from before a restart, which are those with an id below the
+one given. An event has only so many runs, so if there are more, an alarm with that id
+and no app is for the rest.
+-}
+answerLost : Int -> Event -> Progress -> Progress
+answerLost before event progress =
+    let
+        state =
+            progress.state
+
+        lost ( id, waiting ) =
+            case waiting of
+                ForFetch app label ->
+                    if id < before then
+                        Just ( id, Give app (Fetched label (Err (NoAnswer "the node restarted"))) )
+
+                    else
+                        Nothing
+
+                ForRequest _ ->
+                    Nothing
+
+        all =
+            List.filterMap lost (Dict.toList state.waiting)
+
+        now =
+            List.take 8 all
+
+        rest =
+            { state | waiting = List.foldl (\( id, _ ) left -> Dict.remove id left) state.waiting now }
+    in
+    if List.isEmpty (List.drop 8 all) then
+        work event (List.map Tuple.second now) { progress | state = { rest | timers = Dict.remove before rest.timers } }
+
+    else
+        { progress | state = { rest | timers = Dict.insert before { app = "", label = "", at = event.time } rest.timers } }
+            |> emit (Driver.SetTimer before event.time)
+            |> work event (List.map Tuple.second now)
 
 
 
@@ -300,9 +355,21 @@ mostRuns =
 
 work : Event -> List Work -> Progress -> Progress
 work event list progress =
+    workThen event list [] progress
+
+
+{-| What one run asks for beyond the first few goes to the end of the line, in `later`,
+so that no app can keep the others from getting a turn.
+-}
+workThen : Event -> List Work -> List Work -> Progress -> Progress
+workThen event list later progress =
     case list of
         [] ->
-            progress
+            if List.isEmpty later then
+                progress
+
+            else
+                workThen event later [] progress
 
         first :: rest ->
             if progress.runs >= mostRuns then
@@ -313,7 +380,15 @@ work event list progress =
                     ( next, more ) =
                         runApp event first { progress | runs = progress.runs + 1 }
                 in
-                work event (rest ++ more) next
+                workThen event (rest ++ List.take 4 more) (later ++ List.drop 4 more) next
+
+
+{-| How many effects of one run are carried out. A run can ask for far more than the
+kernel could work through. The network app may well send over a hundred packets.
+-}
+mostEffects : Int
+mostEffects =
+    1000
 
 
 runApp : Event -> Work -> Progress -> ( Progress, List Work )
@@ -357,8 +432,18 @@ runApp event job progress =
                                 | state = { state | apps = Dict.insert name { app | running = running, version = app.version + 1 } state.apps }
                                 , touched = Set.insert name progress.touched
                             }
+
+                        ( done, more ) =
+                            List.take mostEffects effects
+                                |> List.foldl (\effect ( so, new ) -> ask event name app.grants effect so |> Tuple.mapSecond (List.foldl (::) new)) ( ran, [] )
                     in
-                    List.foldl (\effect ( so, more ) -> ask event name app.grants effect so |> Tuple.mapSecond (\new -> more ++ new)) ( ran, [] ) effects
+                    ( if List.isEmpty (List.drop mostEffects effects) then
+                        done
+
+                      else
+                        notice name (name ++ " asked for more than " ++ String.fromInt mostEffects ++ " things at once. The rest were dropped.") done
+                    , List.reverse more
+                    )
 
                 Err reason ->
                     let
@@ -419,7 +504,16 @@ ask event name grants effect progress =
                 refused what
 
         refused what =
-            ( notice name ("Refused: " ++ name ++ " has no grant to " ++ what ++ ".") progress, [] )
+            ( if progress.refusals < mostRefusals then
+                notice name ("Refused: " ++ name ++ " has no grant to " ++ what ++ ".") { progress | refusals = progress.refusals + 1 }
+
+              else if progress.refusals == mostRefusals then
+                notice name "Refused: more than can be shown." { progress | refusals = progress.refusals + 1 }
+
+              else
+                progress
+            , []
+            )
 
         without label =
             Dict.filter (\_ alarm -> alarm.app /= name || alarm.label /= label) state.timers
@@ -480,7 +574,7 @@ ask event name grants effect progress =
                 )
 
             else
-                refused ("fetch from " ++ host)
+                refused ("fetch from " ++ briefly host)
 
         Respond id response ->
             if Dict.get id state.waiting == Just (ForRequest name) then
@@ -498,7 +592,7 @@ ask event name grants effect progress =
                 ( progress, [] )
 
             else
-                refused ("talk to " ++ other)
+                refused ("talk to " ++ briefly other)
 
         Print words ->
             needs Console "print" (\_ -> emit (Driver.Print (name ++ ": " ++ words)) progress)
@@ -538,6 +632,37 @@ ask event name grants effect progress =
 
             else
                 refused "put new apps forward"
+
+
+{-| How many refusals are told of for one event. -}
+mostRefusals : Int
+mostRefusals =
+    20
+
+
+{-| An app's words within those of the kernel. They must not run on, start a line of
+their own, or hold orders for a terminal.
+-}
+briefly : String -> String
+briefly words =
+    let
+        start =
+            String.left 60 words
+
+        plain char =
+            if char < ' ' || (char >= '\u{7F}' && char <= '\u{9F}') then
+                ' '
+
+            else
+                char
+    in
+    String.fromList (List.map plain (String.toList start))
+        ++ (if start == words then
+                ""
+
+            else
+                "..."
+           )
 
 
 {-| The host in a web address, without any port. -}
@@ -583,7 +708,11 @@ webRequest event id request progress =
             emit (Driver.WebResponse id Http.notFound) progress
     in
     case String.split "/" path of
-        "" :: "apps" :: name :: _ ->
+        "" :: "apps" :: written :: _ ->
+            let
+                name =
+                    Maybe.withDefault written (Http.unescape (String.replace "+" "%2B" written))
+            in
             case Dict.get name state.apps of
                 Just app ->
                     if List.member WebServe app.grants then
@@ -747,34 +876,53 @@ perform event command progress =
     in
     case command of
         Install name box grants ->
-            if Dict.member name state.apps then
-                Err (name ++ " is already installed. Use upgrade.")
+            let
+                note =
+                    if Dict.member name state.removed then
+                        " It starts afresh. What the earlier one saved is still kept."
 
-            else if name == "" || String.contains "/" name || name == newApp then
-                Err "That is not a name an app can have."
+                    else
+                        ""
+            in
+            mayInstall name state
+                |> Result.andThen (\_ -> freshApp state.budget name box grants)
+                |> Result.map (\new -> ( "Installed " ++ name ++ "." ++ note, withApp event name new progress |> work event [ Give name Started ] ))
+
+        Restore name box grants ->
+            case ( mayInstall name state, Dict.get name state.removed ) of
+                ( Err why, _ ) ->
+                    Err why
+
+                ( _, Nothing ) ->
+                    Err ("Nothing is kept of an app called " ++ name ++ ".")
+
+                ( _, Just model ) ->
+                    loadApp state.budget { name = name, package = box, grants = grants, failures = 0, version = 1, model = Box.get model }
+                        |> Result.map
+                            (\new ->
+                                ( "Installed " ++ name ++ " with what the earlier one saved."
+                                , withApp event name new { progress | state = { state | removed = Dict.remove name state.removed } }
+                                    |> work event [ Give name Started ]
+                                )
+                            )
+
+        Purge "" ->
+            case Dict.toList state.removed of
+                [] ->
+                    Ok ( "Nothing is kept of removed apps.", progress )
+
+                some ->
+                    Ok ( "Kept from removed apps: " ++ String.join ", " (List.map Tuple.first some) ++ ".", progress )
+
+        Purge name ->
+            if Dict.member name state.removed then
+                Ok ( "Deleted what " ++ name ++ " had saved.", { progress | state = { state | removed = Dict.remove name state.removed } } )
+
+            else if Dict.member name state.apps then
+                Err (name ++ " is installed. Remove it first.")
 
             else
-                case App.open "app" "app 1" (Box.get box) of
-                    Nothing ->
-                        Err "This package does not hold an app."
-
-                    Just app ->
-                        let
-                            installed =
-                                { running = App.run (anyApp app) (Box.get app).init
-                                , grants = grants
-                                , package = box
-                                , failures = 0
-                                , version = 1
-                                }
-                        in
-                        Ok
-                            ( "Installed " ++ name ++ "."
-                            , { progress | state = { state | apps = Dict.insert name installed state.apps, removed = Dict.remove name state.removed } }
-                                |> listed
-                                |> tellGivers event
-                                |> work event [ Give name Started ]
-                            )
+                Err ("Nothing is kept of an app called " ++ name ++ ".")
 
         Upgrade name box ->
             case Dict.get name state.apps of
@@ -791,37 +939,57 @@ perform event command progress =
                     Err (name ++ " is not installed.")
 
                 Just old ->
-                    saveApp state.budget name old
-                        |> Result.map
-                            (\saved ->
-                                let
-                                    ( gone, kept ) =
-                                        List.partition (\( _, alarm ) -> alarm.app == name) (Dict.toList state.timers)
+                    let
+                        ( gone, kept ) =
+                            List.partition (\( _, alarm ) -> alarm.app == name) (Dict.toList state.timers)
 
-                                    others waiting =
-                                        case waiting of
-                                            ForFetch app _ ->
-                                                app /= name
+                        others waiting =
+                            case waiting of
+                                ForFetch app _ ->
+                                    app /= name
 
-                                            ForRequest app ->
-                                                app /= name
-                                in
-                                ( "Removed " ++ name ++ ". Its last saved value is kept."
-                                , { progress
-                                    | state =
-                                        { state
-                                            | apps = Dict.remove name state.apps
-                                            , timers = Dict.fromList kept
-                                            , waiting = Dict.filter (\_ w -> others w) state.waiting
-                                            , removed = Dict.insert name saved.model state.removed
-                                            , proposals = List.filter (\one -> one.giver /= name) state.proposals
-                                        }
-                                    , effects = List.map (\( id, _ ) -> Driver.CancelTimer id) gone ++ progress.effects
-                                  }
-                                    |> listed
-                                    |> tellGivers event
-                                )
-                            )
+                                ForRequest app ->
+                                    app /= name
+
+                        -- In a box, as a small value can have a saved form without end.
+                        save _ =
+                            case old.running of
+                                Running running ->
+                                    Box.put (running.save ())
+
+                        -- An app that cannot be saved must still be possible to get rid of.
+                        ( words, removed ) =
+                            case Core.attempt (state.budget // 4) save of
+                                Ok saved ->
+                                    ( ". Its last saved value is kept"
+                                        ++ (if Dict.member name state.removed then
+                                                ", in place of that of an earlier one."
+
+                                            else
+                                                "."
+                                           )
+                                    , Dict.insert name saved state.removed
+                                    )
+
+                                Err reason ->
+                                    ( ". It " ++ failure reason ++ " while saving, so nothing of it is kept.", state.removed )
+                    in
+                    Ok
+                        ( "Removed " ++ name ++ words
+                        , { progress
+                            | state =
+                                { state
+                                    | apps = Dict.remove name state.apps
+                                    , timers = Dict.fromList kept
+                                    , waiting = Dict.filter (\_ w -> others w) state.waiting
+                                    , removed = removed
+                                    , proposals = List.filter (\one -> one.giver /= name) state.proposals
+                                }
+                            , effects = List.map (\( id, _ ) -> Driver.CancelTimer id) gone ++ progress.effects
+                          }
+                            |> listed
+                            |> tellGivers event
+                        )
 
         SetBudget budget ->
             if budget < 1000000 then
@@ -832,6 +1000,54 @@ perform event command progress =
 
         ReplaceKernel _ ->
             Err "Only the command line can replace the kernel."
+
+
+mayInstall : Name -> State -> Result String ()
+mayInstall name state =
+    if Dict.member name state.apps then
+        Err (name ++ " is already installed. Use upgrade.")
+
+    else if name == "" || String.contains "/" name || name == newApp then
+        Err "That is not a name an app can have."
+
+    else
+        Ok ()
+
+
+withApp : Event -> Name -> Installed -> Progress -> Progress
+withApp event name new progress =
+    let
+        state =
+            progress.state
+    in
+    { progress | state = { state | apps = Dict.insert name new state.apps } }
+        |> listed
+        |> tellGivers event
+
+
+{-| An app at its start. Its first model goes through the codec, so that an app that
+cannot be saved is found out before there is anything to lose. This also puts each
+`BigDict` in its saved form.
+-}
+freshApp : Int -> Name -> Box Package -> List Grant -> Result String Installed
+freshApp budget name box grants =
+    let
+        start app _ =
+            let
+                { codec, init } =
+                    Box.get (anyApp app)
+            in
+            codec.decode (codec.encode init)
+
+        begin app =
+            Core.attempt (budget // 4) (start app)
+                |> Result.mapError (\reason -> name ++ " " ++ failure reason ++ " while starting. Nothing was changed.")
+                |> Result.andThen (Result.mapError (\why -> name ++ " cannot read what it saves itself: " ++ why ++ ". Nothing was changed."))
+                |> Result.map (\model -> { running = App.run (anyApp app) model, grants = grants, package = box, failures = 0, version = 1 })
+    in
+    App.open "app" "app 1" (Box.get box)
+        |> Result.fromMaybe "This package does not hold an app."
+        |> Result.andThen begin
 
 
 {-| Give an app another package and other grants, but keep its data. -}
@@ -870,7 +1086,7 @@ saveApp budget name app =
                     running.save ()
     in
     Core.attempt (budget // 4) save
-        |> Result.mapError (\reason -> name ++ " " ++ failure reason ++ " while saving. Nothing was changed.")
+        |> Result.mapError (\reason -> name ++ " " ++ failure reason ++ " while saving. Nothing was changed. " ++ wayOut reason)
         |> Result.map
             (\model ->
                 { name = name
@@ -881,6 +1097,17 @@ saveApp budget name app =
                 , model = model
                 }
             )
+
+
+{-| What the owner can do about an app that cannot be saved. -}
+wayOut : Int -> String
+wayOut reason =
+    case reason of
+        0 ->
+            "Raise the budget, or remove the app."
+
+        _ ->
+            "To go on, remove the app."
 
 
 loadApp : Int -> SavedApp -> Result String Installed
@@ -914,13 +1141,15 @@ replaceKernel state id box =
             , timers = Dict.toList state.timers
             , waiting = Dict.toList state.waiting
             , sockets = Dict.toList state.sockets
-            , removed = Dict.toList state.removed
+            , removed = List.map (Tuple.mapSecond Box.get) (Dict.toList state.removed)
             , nextId = state.nextId
             , budget = state.budget
             }
 
+        -- Saving and loading may each take a quarter of what they are given, so this is
+        -- half of an app's share for each.
         share =
-            state.budget // (1 + Dict.size state.apps)
+            2 * state.budget // (1 + Dict.size state.apps)
 
         next _ =
             case App.open "kernel" "kernel 1" (Box.get box) of
@@ -954,10 +1183,15 @@ restore : Saved -> Result String Machine
 restore saved =
     let
         share =
-            saved.budget // (1 + List.length saved.apps)
+            2 * saved.budget // (1 + List.length saved.apps)
+
+        -- What an app leaves out of its data may have been on its screen. With a new
+        -- version, no click on that screen counts for this one.
+        load app =
+            Result.map (\loaded -> ( app.name, { loaded | version = loaded.version + 1 } )) (loadApp share app)
     in
     saved.apps
-        |> List.map (\app -> Result.map (Tuple.pair app.name) (loadApp share app))
+        |> List.map load
         |> Result.combine
         |> Result.map
             (\apps ->
@@ -966,7 +1200,7 @@ restore saved =
                     , timers = Dict.fromList saved.timers
                     , waiting = Dict.fromList saved.waiting
                     , sockets = Dict.fromList saved.sockets
-                    , removed = Dict.fromList saved.removed
+                    , removed = Dict.fromList (List.map (Tuple.mapSecond Box.put) saved.removed)
                     , nextId = saved.nextId
                     , budget = saved.budget
                     , proposals = []
@@ -1423,7 +1657,7 @@ inWords name grant =
             "set timers"
 
         WebServe ->
-            "answer anyone on the web at /apps/" ++ name
+            "answer anyone on the web at /apps/" ++ String.replace " " "%20" name
 
         WebFetch hosts ->
             "fetch from " ++ String.join ", " hosts
@@ -1537,15 +1771,34 @@ viewPending state pending =
         inTheWay =
             obstacle state pending
 
+        -- An app can be allowed to talk to a name before there is an app with it, and
+        -- whatever then has that name can answer.
+        talkers =
+            Dict.toList state.apps
+                |> List.filter (\( name, app ) -> name /= pending.name && List.member (Talk pending.name) app.grants)
+                |> List.map Tuple.first
+
         others =
-            notAsked pending.asks
+            if List.isEmpty talkers then
+                notAsked pending.asks
+
+            else
+                List.filter (\words -> words /= "talk to your other apps") (notAsked pending.asks)
     in
     [ Html.h2 [] [ Html.text "It asks to" ]
-    , if List.isEmpty pending.asks then
-        Html.p [] [ Html.text "Do nothing outside its own screen. It can only keep what you put in it." ]
+    , if not (List.isEmpty pending.asks) then
+        Html.ul [ Html.class "asks" ] (List.map (viewAsk pending old) pending.asks)
+
+      else if not (List.isEmpty talkers) then
+        Html.p [] [ Html.text "Nothing itself." ]
 
       else
-        Html.ul [ Html.class "asks" ] (List.map (viewAsk pending old) pending.asks)
+        Html.p [] [ Html.text "Do nothing outside its own screen. It can only keep what you put in it." ]
+    , if List.isEmpty talkers then
+        Html.none
+
+      else
+        Html.p [] [ Html.text (String.join ", " talkers ++ " may talk to it already, and it can answer.") ]
     , if List.isEmpty others then
         Html.none
 
@@ -1619,7 +1872,7 @@ warning state pending inTheWay =
                 "This takes the place of your " ++ pending.name ++ " and gets everything saved in it. If it cannot read that, nothing changes."
 
             else if Dict.member pending.name state.removed then
-                "You once had an app called " ++ pending.name ++ ". Its saved data will be deleted."
+                "You once had an app called " ++ pending.name ++ ". This one starts afresh, and what that one saved is still kept."
 
             else
                 ""

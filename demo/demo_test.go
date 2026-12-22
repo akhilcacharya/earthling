@@ -222,9 +222,10 @@ func TestDemo(t *testing.T) {
 	go func(copy string, live *node.Status) { replayed <- sameAfterReplay(copy, live) }(a.copy(), a.now())
 
 	check("13 upgrade", func(t *testing.T) {
-		// Version 2 reads and writes every entry at once, which takes more than usual.
-		a.do("set-budget", a.dir, "4000000000")
+		// However many entries there are, the budget need not be raised for this.
 		a.do("upgrade", a.dir, "guestbook", "v2/Guestbook.earth")
+		// But this page has every entry on it.
+		a.do("set-budget", a.dir, "4000000000")
 		es := a.entries("/all")
 		once(t, tally(t, es), texts)
 		for _, e := range es {
@@ -334,7 +335,7 @@ func TestDemo(t *testing.T) {
 	check("19 replay both", func(t *testing.T) {
 		done := make(chan error, 2)
 		for _, s := range []*server{a, other} {
-			live := s.now()
+			live := s.settled()
 			s.stop()
 			go func() { done <- sameAfterReplay(s.dir, live) }()
 		}

@@ -113,3 +113,83 @@ test("the address does not keep the name of a screen that is gone", () => {
   expect(link.state.app).toBe("give");
   location.hash = "";
 });
+
+const form = (draft: string, on = 0): View =>
+  node("div", {}, { tag: "input", attrs: { value: draft }, on: { input: on }, children: [] }, node("button", { click: on + 1 }, "Save"));
+
+test("typing goes on after the connection was lost", () => {
+  const { link, socket } = start(form(""));
+  link.happen([0], "input", "Buy");
+  link.happen([0], "input", "Buy milk");
+  socket.onclose();
+  expect(link.state.view).toEqual(form(""));
+  link.connect();
+  const again = FakeSocket.last;
+  again.tell({ apps: ["tab"] });
+  expect(again.sent[0]).toEqual({ open: "tab" });
+  again.tell({ app: "tab", version: 1, view: form("") });
+  again.tell({ app: "tab", version: 2, view: form("Buy") });
+  expect(again.sent.slice(1).map((m) => m.value)).toEqual(["Buy", "Buy milk"]);
+  expect(link.state.notices.length).toBe(0);
+});
+
+test("what had its answer is not sent again", () => {
+  const { link, socket } = start(form(""));
+  link.happen([0], "input", "Buy");
+  socket.tell({ app: "tab", version: 2, view: form("Buy") });
+  link.click([1]);
+  socket.tell({ app: "tab", version: 3, view: form("") });
+  socket.onclose();
+  link.connect();
+  FakeSocket.last.tell({ apps: ["tab"] });
+  FakeSocket.last.tell({ app: "tab", version: 3, view: form("") });
+  expect(FakeSocket.last.sent).toEqual([{ open: "tab" }]);
+});
+
+test("a click that may have arrived is not sent twice", () => {
+  const { link, socket } = start(form("Buy"));
+  link.click([1]);
+  socket.onclose();
+  expect(link.state.notices.length).toBe(1);
+  link.connect();
+  FakeSocket.last.tell({ apps: ["tab"] });
+  FakeSocket.last.tell({ app: "tab", version: 1, view: form("Buy") });
+  expect(FakeSocket.last.sent).toEqual([{ open: "tab" }]);
+});
+
+test("going to another app waits for what was typed", () => {
+  const { link, socket } = start(form(""));
+  socket.tell({ apps: ["notes", "tab"] });
+  for (const words of ["h", "hello"]) link.happen([0], "input", words);
+  link.click([1]);
+  link.open("notes");
+  expect(link.state.app).toBe("tab");
+  socket.tell({ app: "tab", version: 2, view: form("h") });
+  socket.tell({ app: "tab", version: 3, view: form("hello") });
+  expect(link.state.app).toBe("tab");
+  socket.tell({ app: "tab", version: 4, view: form("") });
+  expect(socket.sent.map((m) => m.open ?? m.value)).toEqual(["h", "hello", "", "notes"]);
+  expect([link.state.app, link.state.view, link.state.notices.length]).toEqual(["notes", null, 0]);
+});
+
+test("but not if you come back, or for ever", async () => {
+  const { link, socket } = start(form(""));
+  socket.tell({ apps: ["notes", "tab"] });
+  link.happen([0], "input", "h");
+  link.open("notes");
+  link.open("tab");
+  socket.tell({ app: "tab", version: 2, view: form("h") });
+  expect(link.state.app).toBe("tab");
+  link.happen([0], "input", "hi");
+  link.open("notes");
+  await Bun.sleep(2100);
+  expect([link.state.app, link.state.notices.length]).toEqual(["notes", 1]);
+});
+
+test("after an event that failed, the next ones still count", () => {
+  const { link, socket } = start(form(""));
+  link.click([1]);
+  link.click([1]);
+  socket.tell({ failed: true });
+  expect([socket.sent.length, link.state.notices.length]).toEqual([2, 1]);
+});

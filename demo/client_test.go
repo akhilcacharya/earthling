@@ -136,6 +136,21 @@ func (s *server) now() *node.Status {
 	return r.Status
 }
 
+// settled is now, once no more packets are on their way to change it.
+func (s *server) settled() *node.Status {
+	s.t.Helper()
+	last := s.now()
+	for range 50 {
+		time.Sleep(300 * time.Millisecond)
+		next := s.now()
+		if next.Event == last.Event {
+			return next
+		}
+		last = next
+	}
+	return last
+}
+
 func (s *server) advance(seconds int) { s.t.Helper(); s.do("advance", s.dir, fmt.Sprint(seconds)) }
 
 // memory is the most the process has held, in bytes.

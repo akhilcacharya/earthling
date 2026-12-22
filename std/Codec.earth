@@ -157,9 +157,17 @@ dict key item =
     map Dict.fromList Dict.toList (list (pair key item))
 
 
+{-| Saving a large one costs nothing, and loading it only a look at some of its entries.
+An entry is read with `item` when the app asks for it, so if an older version saved
+entries in another way, `item` must be able to read those too.
+-}
 bigDict : Codec comparable -> Codec v -> Codec (BigDict comparable v)
 bigDict key item =
-    map BigDict.fromList BigDict.toList (list (pair key item))
+    let
+        rules =
+            Box.put { readKey = key.decode, readItem = item.decode, writeKey = key.encode, writeItem = item.encode }
+    in
+    { encode = BigDict.save rules, decode = BigDict.load rules }
 
 
 {-| Use a codec for a different type, given how to turn each into the other. -}

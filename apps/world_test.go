@@ -48,6 +48,7 @@ type world struct {
 
 	loss, repeat float64
 	delay        int64 // the longest; packets overtake each other below it
+	lag          int64 // how late timers go off
 	blocked      func(from, to string) bool
 
 	packets, largest int
@@ -170,7 +171,7 @@ func (n *node) act(e *core.Tagged) {
 }
 
 func (n *node) arm(label string, at int64) {
-	n.w.after(max(at-n.w.now, 0), func() {
+	n.w.after(max(at-n.w.now, 0)+n.w.lag, func() {
 		if n.up && n.timers[label] == at {
 			delete(n.timers, label)
 			n.give(core.Tag(inTimer, core.Bytes(label)))
@@ -211,6 +212,10 @@ func (n *node) told(app string, v *core.Tagged) {
 func (w *world) wire(n *node, to string, packet []byte) {
 	w.packets++
 	w.largest = max(w.largest, len(packet))
+	if len(packet) > 12<<10 {
+		w.t.Errorf("%s sent %d bytes, more than a node lets through", n.name, len(packet))
+		return
+	}
 	if len(w.seen) < 200 {
 		w.seen = append(w.seen, packet)
 	}

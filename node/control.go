@@ -89,8 +89,11 @@ func newControl(n *Node) (*control, error) {
 	go func() {
 		for {
 			conn, err := listener.Accept()
-			if err != nil {
+			if errors.Is(err, net.ErrClosed) {
 				return
+			} else if err != nil {
+				time.Sleep(100 * time.Millisecond) // such as having too many files open
+				continue
 			}
 			go func() {
 				defer conn.Close()
@@ -114,7 +117,12 @@ func (c *control) stop() { c.listener.Close() }
 func (c *control) do(cmd Command) (Reply, error) {
 	name := core.Bytes(clean(cmd.Name))
 	pkg := &Package{}
-	if cmd.Package != nil {
+	switch cmd.Do {
+	case "install", "restore", "upgrade", "replace-kernel":
+		// An event that names a box nobody has would stop the node for good.
+		if len(cmd.Package) == 0 {
+			return Reply{}, errors.New("this command needs a package")
+		}
 		var err error
 		if pkg, err = DecodePackage(cmd.Package); err != nil {
 			return Reply{}, err
@@ -123,21 +131,25 @@ func (c *control) do(cmd Command) (Reply, error) {
 	box := core.Box{Hash: pkg.Root}
 	switch cmd.Do {
 	case "install":
-		var grants []core.Value
-		for _, g := range cmd.Grants {
-			v, err := grantValue(g)
-			if err != nil {
-				return Reply{}, err
-			}
-			grants = append(grants, v)
+		grants, err := grantValues(cmd.Grants)
+		if err != nil {
+			return Reply{}, err
 		}
-		return c.command(core.Tag(0, name, box, listValue(grants...)), pkg.Boxes)
+		return c.command(core.Tag(0, name, box, grants), pkg.Boxes)
 	case "upgrade":
 		return c.command(core.Tag(1, name, box), pkg.Boxes)
 	case "remove":
 		return c.command(core.Tag(2, name), nil)
 	case "replace-kernel":
 		return c.command(core.Tag(3, box), pkg.Boxes)
+	case "purge":
+		return c.command(core.Tag(5, name), nil)
+	case "restore":
+		grants, err := grantValues(cmd.Grants)
+		if err != nil {
+			return Reply{}, err
+		}
+		return c.command(core.Tag(6, name, box, grants), pkg.Boxes)
 	case "set-budget":
 		return c.command(core.Tag(4, core.Int(cmd.Number)), nil)
 	case "status":
@@ -164,6 +176,18 @@ func (c *control) do(cmd Command) (Reply, error) {
 	return Reply{}, fmt.Errorf("there is no command %q", cmd.Do)
 }
 
+func grantValues(grants []string) (core.Value, error) {
+	var out []core.Value
+	for _, g := range grants {
+		v, err := grantValue(g)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return listValue(out...), nil
+}
+
 // command sends the kernel a command and waits for its answer.
 func (c *control) command(v core.Value, boxes map[core.Hash][]byte) (Reply, error) {
 	answer := make(chan Reply, 1)
@@ -177,7 +201,7 @@ func (c *control) command(v core.Value, boxes map[core.Hash][]byte) (Reply, erro
 	case r := <-answer:
 		return r, nil
 	default:
-		return Reply{}, errors.New("the node did not answer")
+		return Reply{}, errors.New("the node did not answer. If it was made with an older version of Earthling, use replace-kernel first")
 	}
 }
 

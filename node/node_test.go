@@ -279,7 +279,7 @@ func TestJSONMatchesEarthling(t *testing.T) {
 			t.Fatalf("%s: %v", core.Show(v), err)
 		}
 		var r reader
-		ours := r.json(v)
+		ours := r.message(v)
 		if r.err != nil {
 			t.Fatal(r.err)
 		}

@@ -62,7 +62,7 @@ func TestPacketLimits(t *testing.T) {
 	now := time.Unix(1000, 0)
 	count := func(addr func(i int) string, tries int) (n int) {
 		for i := range tries {
-			if l.allow(netip.MustParseAddr(addr(i)), now) {
+			if l.allow(netip.MustParseAddr(addr(i)), now, 0) {
 				n++
 			}
 		}

@@ -32,6 +32,13 @@ An app can do only what its grants allow. Other commands: `upgrade`, `remove`,
 node stopped, `replay` (rebuild the state from the log and compare) and `sweep`
 (delete saved data that nothing needs).
 
+What a removed app saved is kept. `install` with `--restore` carries on with it, and
+`purge` deletes it. The log still has the events it came from.
+
+After pulling a new version of Earthling, run `replace-kernel` once on each node, and
+`upgrade` for each app. If the new version counts work in another way, `replay` starts
+from the state in which it took over, and says so.
+
 A node's folder holds its secret keys, unencrypted. Keep it private.
 
 ## Connect two nodes
@@ -49,6 +56,9 @@ If neither can be reached, connect both to a third node that can. There, press "
 packets on between my peers"; on the other two, "Use as my relay". An invitation then
 works between them. The relay cannot read what it passes on, and is left out once the
 two can reach each other through their routers.
+
+Both nodes need the same version of the network app. After pulling a new version, build it
+and install it again on each node; peers and messages are kept.
 
 "Make a recovery key" gives a text to keep somewhere else. Whoever pastes it into a new
 node takes over the name of the old one, with its peers but not its other data. If
@@ -69,8 +79,6 @@ app itself, so what runs is what you could read. Nobody can give an app that has
 of a node, such as the network app, or one made of several files.
 
 To allow later what you crossed out, have the same app sent again.
-
-A node made by an older version needs `replace-kernel` first.
 
 ## The other apps
 

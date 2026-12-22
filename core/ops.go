@@ -87,25 +87,25 @@ func init() {
 			h := sha256.Sum256([]byte(b[0]))
 			return Bytes(h[:]), nil
 		})},
-		{"signpublic", 1, bytesOp(func(b []Bytes) (Value, error) {
+		{"signpublic", 1, slowOp(func(b []Bytes) (Value, error) {
 			if len(b[0]) != ed25519.SeedSize {
 				return nil, &Halt{BadValue}
 			}
 			key := ed25519.NewKeyFromSeed([]byte(b[0]))
 			return Bytes(key.Public().(ed25519.PublicKey)), nil
 		})},
-		{"sign", 2, bytesOp(func(b []Bytes) (Value, error) {
+		{"sign", 2, slowOp(func(b []Bytes) (Value, error) {
 			if len(b[0]) != ed25519.SeedSize {
 				return nil, &Halt{BadValue}
 			}
 			return Bytes(ed25519.Sign(ed25519.NewKeyFromSeed([]byte(b[0])), []byte(b[1]))), nil
 		})},
-		{"verify", 3, bytesOp(func(b []Bytes) (Value, error) {
+		{"verify", 3, slowOp(func(b []Bytes) (Value, error) {
 			// Go panics on a key of the wrong length.
 			return Bool(len(b[0]) == ed25519.PublicKeySize &&
 				ed25519.Verify([]byte(b[0]), []byte(b[1]), []byte(b[2]))), nil
 		})},
-		{"shared", 2, bytesOp(shared)},
+		{"shared", 2, slowOp(shared)},
 		{"seal", 4, bytesOp(func(b []Bytes) (Value, error) {
 			if len(b[0]) != chacha20poly1305.KeySize || len(b[1]) != chacha20poly1305.NonceSize {
 				return nil, &Halt{BadValue}
@@ -169,6 +169,18 @@ func numbers(handled func(a, b int64) int64, f func(a, b *big.Int) (Value, error
 			return nil, err
 		}
 		return f(a.Int, b.Int)
+	}
+}
+
+// slowOp is for signatures and shared secrets, each of which takes about as long as
+// a thousand steps.
+func slowOp(f func([]Bytes) (Value, error)) func(*run, []Value) (Value, error) {
+	g := bytesOp(f)
+	return func(r *run, args []Value) (Value, error) {
+		if err := r.spend(1000); err != nil {
+			return nil, err
+		}
+		return g(r, args)
 	}
 }
 

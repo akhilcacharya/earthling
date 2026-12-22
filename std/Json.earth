@@ -43,6 +43,9 @@ encode value =
 
                 VVariant name values ->
                     between "[" ([ quote name ] :: List.map go values) "]"
+
+                VTable table ->
+                    go (Value.pairs table)
     in
     String.concat (go value)
 

@@ -1,4 +1,4 @@
-import { memo, useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
+import { Component, memo, useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { Link, type View } from "./link.ts";
 
@@ -58,7 +58,13 @@ function draw(view: View, path: number[]): ReactNode {
   if (tag === "input" || tag === "textarea") return <Field key={key} tag={tag} attrs={attrs} path={path} listens={"input" in on} />;
   const Tag = tag as "div";
   return (
-    <Tag key={key} {...attributes(attrs)} onClick={"click" in on ? (e) => link.click(path, e.detail > 1) : undefined}>
+    <Tag
+      key={key}
+      {...attributes(attrs)}
+      // Or the browser would load the page again.
+      onSubmit={tag === "form" ? (e) => e.preventDefault() : undefined}
+      onClick={"click" in on ? (e) => link.click(path, e.detail > 1) : undefined}
+    >
       {view.children.map((c, i) => draw(c, [...path, i]))}
     </Tag>
   );
@@ -66,12 +72,27 @@ function draw(view: View, path: number[]): ReactNode {
 
 const Screen = memo(({ view }: { view: View }) => <>{draw(view, [])}</>);
 
+// Guard keeps the rest of the page when a screen cannot be drawn, such as one that nests
+// thousands deep. It tries again with each new screen.
+class Guard extends Component<{ view: View }, { failed: boolean; view: View | null }> {
+  state = { failed: false, view: null as View | null };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  static getDerivedStateFromProps(props: { view: View }, state: { view: View | null }) {
+    return props.view === state.view ? null : { failed: false, view: props.view };
+  }
+  render() {
+    return this.state.failed ? <p>This screen could not be drawn.</p> : <Screen view={this.props.view} />;
+  }
+}
+
 function Page() {
   const s = useSyncExternalStore(link.subscribe, link.read);
   useEffect(() => {
     const follow = () => {
       const app = decodeURIComponent(location.hash.slice(1));
-      if (app && app !== link.state.app && link.state.apps.includes(app)) link.open(app);
+      if (app && link.state.apps.includes(app)) link.open(app);
     };
     addEventListener("hashchange", follow);
     return () => removeEventListener("hashchange", follow);
@@ -93,7 +114,7 @@ function Page() {
         </p>
       </nav>
       <main key={s.app}>
-        {s.view !== null ? <Screen view={s.view} /> : s.connected && s.apps.length === 0 ? <p>No apps yet. Add one with earthling install.</p> : null}
+        {s.view !== null ? <Guard view={s.view} /> : s.connected && s.apps.length === 0 ? <p>No apps yet. Add one with earthling install.</p> : null}
       </main>
       <div className="notices" role="status">
         {s.notices.map((n) => (

@@ -1,8 +1,17 @@
-# Earthling core, version 1
+# Earthling core, version 2
 
 The core is the frozen part of Earthling. This page fills in the core section of
 the main spec exactly enough to write a second evaluator. Points marked **(new)**
 settle something the main spec leaves open.
+
+Any change here that can give another result, or another cost, makes a new version. A
+node keeps the version it runs on in its file `version`, with the state in which that
+version took over. **(new)**
+
+| Version | Changed |
+| --- | --- |
+| 1 | the first |
+| 2 | copying many values at once, and signatures, cost more |
 
 ## Values
 
@@ -55,6 +64,12 @@ call is applied to the rest **(new)**. A call in tail position keeps no frame.
 - Starting any expression: 1.
 - Each new value: 1. New values are the result of `tag` and `fn`, each member of a
   `letrec`, and the function made by a call with too few arguments.
+- Copying many values at once: 1 for each 8, rounded down. That is for the captures of
+  a `fn` or `letrec`, the arguments a function already holds when a call still gives it
+  too few, the fields a case takes from a value, and, on entering a function's body, its
+  captures, the members of its group and the arguments it already held. **(new)**
+- `signpublic`, `sign`, `verify` and `shared`: 1000 each, before anything else about
+  the operation but its first 1. **(new)**
 - Each operation: 1, then its arguments are checked, then 1 per 64 bytes handled,
   rounded up. All of it is charged before the work is done.
 

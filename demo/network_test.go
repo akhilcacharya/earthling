@@ -293,7 +293,7 @@ func TestRealNetwork(t *testing.T) {
 	step("a cut line and a crash lost nothing")
 
 	for _, s := range []*server{one, two, three, pub} {
-		live := s.now()
+		live := s.settled()
 		s.stop()
 		if err := sameAfterReplay(s.dir, live); err != nil {
 			t.Error(err)

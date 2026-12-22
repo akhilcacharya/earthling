@@ -136,6 +136,10 @@ func unifyRecords(a, b *trec) bool {
 			onlyB[name] = t
 		}
 	}
+	// A shared field may have led back to one of these records and told more of it.
+	if a2, b2 := prune(a).(*trec), prune(b).(*trec); a2 != a || b2 != b {
+		return unifyRecords(a2, b2)
+	}
 	switch {
 	case a.rest == nil && b.rest == nil:
 		return len(onlyA) == 0 && len(onlyB) == 0

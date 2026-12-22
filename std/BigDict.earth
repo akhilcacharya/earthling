@@ -1,218 +1,124 @@
-module BigDict exposing (BigDict, empty, foldl, fromList, get, insert, member, remove, toList)
+module BigDict exposing (BigDict, Rules, empty, foldl, fromList, get, insert, load, member, remove, save, toList)
 
-{-| A Dict that can hold more than fits in memory. Its nodes are boxes, and a
-lookup loads only the ones it passes through.
+{-| A Dict that can hold more than fits in memory. A lookup loads only the few parts
+that it passes through.
+
+Once a codec has loaded it, which happens when an app is installed, it holds everything
+in saved form. An entry is written on the way in and read on the way out. So to save it
+costs nothing, however large it is, and an upgrade does not have to go through it: the
+new version reads each old entry when it needs it.
 -}
 
+import Table exposing (Table)
 
-{-| Leaves hold values in order of key. A branch has each half with the smallest
-key inside it.
--}
+
 type BigDict k v
-    = Leaf (List ( k, v ))
-    | Branch (List ( k, Box (BigDict k v) ))
+    = Plain (Table k v)
+    | Kept (Box (Rules k v)) (Table Value Value)
 
 
-{-| The most entries in one node. -}
-widest : Int
-widest =
-    16
+{-| How to read and write the entries. In a box, so that two of these can be compared,
+and so that a BigDict can be.
+-}
+type alias Rules k v =
+    { readKey : Value -> Result String k
+    , readItem : Value -> Result String v
+    , writeKey : k -> Value
+    , writeItem : v -> Value
+    }
 
 
 empty : BigDict k v
 empty =
-    Leaf []
+    Plain Table.empty
 
 
-{-| The last entry whose key is no larger than the one given. -}
-inside : comparable -> List ( comparable, a ) -> Maybe a
-inside key entries =
-    case entries of
-        [] ->
-            Nothing
+{-| An entry that the codec cannot read. The data is still there, so the way out is an
+upgrade to a version that can.
+-}
+sure : Result String a -> a
+sure result =
+    case result of
+        Ok a ->
+            a
 
-        [ ( _, only ) ] ->
-            Just only
+        Err _ ->
+            halt "the codec cannot read an entry of a BigDict"
 
-        ( _, this ) :: (( next, _ ) :: _ as rest) ->
-            if key < next then
-                Just this
 
-            else
-                inside key rest
+{-| How a saved key compares to the one that is wanted. -}
+against : Rules comparable v -> comparable -> Value -> Order
+against rules key =
+    let
+        readKey =
+            rules.readKey
+    in
+    \k -> compare (sure (readKey k)) key
 
 
 get : comparable -> BigDict comparable v -> Maybe v
 get key dict =
     case dict of
-        Branch parts ->
-            Maybe.andThen (\box -> get key (Box.get box)) (inside key parts)
+        Plain table ->
+            Table.find (\k -> compare k key) table
 
-        Leaf entries ->
+        Kept boxed table ->
             let
-                look left =
-                    case left of
-                        [] ->
-                            Nothing
-
-                        ( k, v ) :: rest ->
-                            case compare k key of
-                                LT ->
-                                    look rest
-
-                                EQ ->
-                                    Just v
-
-                                GT ->
-                                    Nothing
+                rules =
+                    Box.get boxed
             in
-            look entries
+            Maybe.map (\v -> sure (rules.readItem v)) (Table.find (against rules key) table)
 
 
 member : comparable -> BigDict comparable v -> Bool
 member key dict =
-    get key dict /= Nothing
+    case dict of
+        Plain table ->
+            Table.find (\k -> compare k key) table /= Nothing
+
+        Kept boxed table ->
+            Table.find (against (Box.get boxed) key) table /= Nothing
 
 
 insert : comparable -> v -> BigDict comparable v -> BigDict comparable v
 insert key value dict =
-    case grow key value dict of
-        [ one ] ->
-            one
-
-        parts ->
-            Branch (List.map entry parts)
-
-
-{-| A node as its parent lists it. -}
-entry : BigDict k v -> ( k, Box (BigDict k v) )
-entry part =
-    ( smallest part, Box.put part )
-
-
-smallest : BigDict k v -> k
-smallest dict =
     case dict of
-        Leaf (( k, _ ) :: _) ->
-            k
+        Plain table ->
+            Plain (Table.insert (\k -> compare k key) key value table)
 
-        Branch (( k, _ ) :: _) ->
-            k
-
-        _ ->
-            halt "an empty node has no smallest key"
-
-
-{-| Insert, giving two nodes if one would be too wide. -}
-grow : comparable -> v -> BigDict comparable v -> List (BigDict comparable v)
-grow key value dict =
-    case dict of
-        Leaf entries ->
+        Kept boxed table ->
             let
-                place left =
-                    case left of
-                        [] ->
-                            [ ( key, value ) ]
-
-                        ( k, v ) :: rest ->
-                            case compare key k of
-                                LT ->
-                                    ( key, value ) :: left
-
-                                EQ ->
-                                    ( key, value ) :: rest
-
-                                GT ->
-                                    ( k, v ) :: place rest
+                rules =
+                    Box.get boxed
             in
-            List.map Leaf (halves (place entries))
-
-        Branch parts ->
-            let
-                place left =
-                    case left of
-                        [] ->
-                            []
-
-                        [ ( _, only ) ] ->
-                            List.map entry (grow key value (Box.get only))
-
-                        ( k, this ) :: (( next, _ ) :: _ as rest) ->
-                            if key < next then
-                                List.map entry (grow key value (Box.get this)) ++ rest
-
-                            else
-                                ( k, this ) :: place rest
-            in
-            List.map Branch (halves (place parts))
-
-
-halves : List a -> List (List a)
-halves entries =
-    let
-        size =
-            List.length entries
-    in
-    if size <= widest then
-        [ entries ]
-
-    else
-        [ List.take (size // 2) entries, List.drop (size // 2) entries ]
+            Kept boxed (Table.insert (against rules key) (rules.writeKey key) (rules.writeItem value) table)
 
 
 remove : comparable -> BigDict comparable v -> BigDict comparable v
 remove key dict =
     case dict of
-        Leaf entries ->
-            Leaf (List.filter (\( k, _ ) -> k /= key) entries)
+        Plain table ->
+            Plain (Table.remove (\k -> compare k key) table)
 
-        Branch parts ->
-            let
-                shrink part =
-                    case remove key (Box.get part) of
-                        Leaf [] ->
-                            []
-
-                        Branch [] ->
-                            []
-
-                        less ->
-                            [ entry less ]
-
-                place left =
-                    case left of
-                        [] ->
-                            []
-
-                        [ ( _, only ) ] ->
-                            shrink only
-
-                        ( k, this ) :: (( next, _ ) :: _ as rest) ->
-                            if key < next then
-                                shrink this ++ rest
-
-                            else
-                                ( k, this ) :: place rest
-            in
-            case place parts of
-                [] ->
-                    empty
-
-                [ ( _, only ) ] ->
-                    Box.get only
-
-                fewer ->
-                    Branch fewer
+        Kept boxed table ->
+            Kept boxed (Table.remove (against (Box.get boxed) key) table)
 
 
 foldl : (k -> v -> b -> b) -> b -> BigDict k v -> b
 foldl f start dict =
     case dict of
-        Leaf entries ->
-            List.foldl (\( k, v ) done -> f k v done) start entries
+        Plain table ->
+            Table.foldl f start table
 
-        Branch parts ->
-            List.foldl (\( _, box ) done -> foldl f done (Box.get box)) start parts
+        Kept boxed table ->
+            let
+                rules =
+                    Box.get boxed
+
+                ( readKey, readItem ) =
+                    ( rules.readKey, rules.readItem )
+            in
+            Table.foldl (\k v done -> f (sure (readKey k)) (sure (readItem v)) done) start table
 
 
 toList : BigDict k v -> List ( k, v )
@@ -223,3 +129,128 @@ toList dict =
 fromList : List ( comparable, v ) -> BigDict comparable v
 fromList list =
     List.foldl (\( k, v ) done -> insert k v done) empty list
+
+
+
+-- FOR CODECS
+
+
+{-| The saved form. It is there already if the same rules made it. -}
+save : Box (Rules k v) -> BigDict k v -> Value
+save boxed dict =
+    let
+        rules =
+            Box.get boxed
+    in
+    case dict of
+        Plain table ->
+            VTable (Table.map rules.writeKey rules.writeItem table)
+
+        Kept others table ->
+            if others == boxed then
+                VTable table
+
+            else
+                let
+                    old =
+                        Box.get others
+
+                    ( readKey, readItem ) =
+                        ( old.readKey, old.readItem )
+
+                    ( writeKey, writeItem ) =
+                        ( rules.writeKey, rules.writeItem )
+                in
+                VTable (Table.map (\k -> writeKey (sure (readKey k))) (\v -> writeItem (sure (readItem v))) table)
+
+
+{-| How many parts of a large table to look through when it is loaded. This covers all
+of about a thousand entries, and of more than that a part here and there.
+-}
+looked : Int
+looked =
+    100
+
+
+{-| Take over a saved table. A list of pairs will do too, as saved by older versions
+and as sent by other nodes; as that can come from anywhere, all of it is checked.
+-}
+load : Box (Rules comparable v) -> Value -> Result String (BigDict comparable v)
+load boxed saved =
+    let
+        rules =
+            Box.get boxed
+
+        ( readKey, readItem ) =
+            ( rules.readKey, rules.readItem )
+
+        -- Whether all can be read, and whether the keys are in order.
+        check before entries =
+            case entries of
+                [] ->
+                    Ok True
+
+                ( k, v ) :: rest ->
+                    case ( readKey k, readItem v ) of
+                        ( Ok key, Ok _ ) ->
+                            if isAfter key before then
+                                check (Just key) rest
+
+                            else
+                                Result.map (\_ -> False) (check Nothing rest)
+
+                        ( Err why, _ ) ->
+                            Err why
+
+                        ( _, Err why ) ->
+                            Err why
+
+        isAfter key before =
+            case before of
+                Just last ->
+                    compare last key == LT
+
+                Nothing ->
+                    True
+
+        add k v table =
+            Table.insert (against rules (sure (readKey k))) k v table
+
+        pair v =
+            case v of
+                VList [ k, item ] ->
+                    Ok ( k, item )
+
+                _ ->
+                    Err "expected a pair"
+    in
+    case saved of
+        VTable table ->
+            check Nothing (Table.sample looked table)
+                |> Result.map
+                    (\inOrder ->
+                        if inOrder then
+                            Kept boxed table
+
+                        else
+                            -- The new keys sort in another way than the old ones did.
+                            Kept boxed (Table.foldl add Table.empty table)
+                    )
+
+        VList items ->
+            Result.combine (List.map pair items)
+                |> Result.andThen
+                    (\entries ->
+                        check Nothing entries
+                            |> Result.map
+                                (\inOrder ->
+                                    if inOrder then
+                                        Kept boxed (Table.fromSorted entries)
+
+                                    else
+                                        Kept boxed (List.foldl (\( k, v ) table -> add k v table) Table.empty entries)
+                                )
+                    )
+
+        _ ->
+            Err "expected a table"

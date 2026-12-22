@@ -317,7 +317,12 @@ func (c *checker) definitions(decls []*valueDecl) {
 	for _, d := range decls {
 		c.enter(d.pos, declared(d))
 	}
-	for _, group := range sortDecls(decls) {
+	for _, d := range decls {
+		if d.declared != nil {
+			c.names[d.name] = c.annotation(d)
+		}
+	}
+	for _, group := range sortDecls(decls, true) {
 		c.level++
 		if d := group[0]; d.pattern != nil {
 			// Taking a value apart does not generalize, so stay at this level.
@@ -328,9 +333,7 @@ func (c *checker) definitions(decls []*valueDecl) {
 		}
 		types := make([]ty, len(group))
 		for i, d := range group {
-			if d.declared != nil {
-				c.names[d.name] = c.annotation(d)
-			} else {
+			if d.declared == nil {
 				types[i] = c.fresh(0)
 				c.names[d.name] = mono(types[i])
 			}
@@ -387,7 +390,7 @@ func (c *checker) annotated(d *valueDecl) {
 		}
 		names = append(names, boundNames(a)...)
 		c.enter(a.at(), boundNames(a))
-		want(a.at(), c.pattern(a), f.args[0], "This pattern is for %s, but the type of `%[1]s` says %[3]s.", d.name)
+		want(a.at(), c.pattern(a), f.args[0], "This pattern is for %[2]s, but the type of `%[1]s` says %[3]s.", d.name)
 		rest = f.args[1]
 	}
 	want(d.body.at(), c.expr(d.body), rest, "The body of `%s` is %s, but its type says %s.", d.name)
@@ -447,7 +450,7 @@ func (c *checker) pattern(p pattern) ty {
 		t := c.instantiate(k.typ)
 		for _, a := range p.args {
 			f := prune(t).(*tcon)
-			want(a.at(), c.pattern(a), f.args[0], "This pattern is for %s, but `%[1]s` holds %[3]s here.", p.name)
+			want(a.at(), c.pattern(a), f.args[0], "This pattern is for %[2]s, but `%[1]s` holds %[3]s here.", p.name)
 			t = f.args[1]
 		}
 		return t
@@ -548,7 +551,7 @@ func (c *checker) expr(e expr) ty {
 			}
 			seen[f.name] = true
 			field := c.field(f.pos, t, f.name)
-			want(f.value.at(), c.expr(f.value), field, "This value is %s, but the field `%[1]s` is %[3]s.", f.name)
+			want(f.value.at(), c.expr(f.value), field, "This value is %[2]s, but the field `%[1]s` is %[3]s.", f.name)
 		}
 		c.records[e] = t
 		return t

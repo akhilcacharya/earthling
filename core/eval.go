@@ -9,6 +9,10 @@ import (
 // Reason says why a program halted.
 type Reason int64
 
+// Version names the rules in docs/core.md. A change to any of them, even to what an
+// operation costs, makes a new one, as the same program may then give another result.
+const Version = 2
+
 const (
 	OutOfBudget Reason = iota
 	NoCase
@@ -229,7 +233,7 @@ func (r *run) eval(e Expr, env []Value) (Value, error) {
 				return nil, err
 			}
 			if ok {
-				if e, env, err = choose(x, env, v); err != nil {
+				if e, env, err = r.choose(x, env, v); err != nil {
 					return nil, err
 				}
 				continue
@@ -238,7 +242,7 @@ func (r *run) eval(e Expr, env []Value) (Value, error) {
 			e = x.Subject
 			continue
 		case *LetRec:
-			if err := r.spend(int64(len(x.Members))); err != nil {
+			if err := r.spend(int64(len(x.Members) + len(x.Captures)/8)); err != nil {
 				return nil, err
 			}
 			c := newClosure(x.Members, capture(env, x.Captures))
@@ -246,7 +250,7 @@ func (r *run) eval(e Expr, env []Value) (Value, error) {
 			e = x.Body
 			continue
 		case *Fn:
-			if err := r.spend(1); err != nil {
+			if err := r.spend(int64(1 + len(x.Captures)/8)); err != nil {
 				return nil, err
 			}
 			return newClosure(x.Member, capture(env, x.Captures)).selves[0], nil
@@ -355,7 +359,7 @@ func (r *run) resume(v Value) (Expr, []Value, Value, error) {
 		return x.Body, bind(f.env, v), nil, nil
 	case *Match:
 		r.pop()
-		e, env, err := choose(x, f.env, v)
+		e, env, err := r.choose(x, f.env, v)
 		return e, env, nil, err
 	case *Call:
 		r.parts = append(r.parts, v)
@@ -370,11 +374,16 @@ func (r *run) resume(v Value) (Expr, []Value, Value, error) {
 	return nil, nil, nil, fmt.Errorf("core: unknown frame %T", f.expr)
 }
 
-func choose(m *Match, env []Value, v Value) (Expr, []Value, error) {
+// choose picks the case for a value. Like every copy of many values at once, taking
+// its fields costs 1 for each 8.
+func (r *run) choose(m *Match, env []Value, v Value) (Expr, []Value, error) {
 	switch v := v.(type) {
 	case *Tagged:
 		for _, c := range m.Cases {
 			if c.Number == nil && c.Tag == v.Tag && c.Fields == len(v.Fields) {
+				if err := r.spend(int64(len(v.Fields) / 8)); err != nil {
+					return nil, nil, err
+				}
 				return c.Body, bind(env, v.Fields...), nil
 			}
 		}
@@ -401,14 +410,20 @@ func (r *run) apply(v Value, args []Value) (Expr, []Value, Value, error) {
 	}
 	missing := f.missing()
 	if len(args) < missing {
+		if err := r.spend(int64(1 + len(f.applied)/8)); err != nil {
+			return nil, nil, nil, err
+		}
 		applied := append(f.applied[:len(f.applied):len(f.applied)], args...)
-		return nil, nil, &Function{f.closure, f.index, applied}, r.spend(1)
+		return nil, nil, &Function{f.closure, f.index, applied}, nil
 	}
 	if len(args) > missing {
 		r.frames = append(r.frames, frame{args: append([]Value(nil), args[missing:]...)})
 		args = args[:missing]
 	}
 	c := f.closure
+	if err := r.spend(int64(len(c.captures)+len(c.selves)+len(f.applied)) / 8); err != nil {
+		return nil, nil, nil, err
+	}
 	env := make([]Value, 0, len(c.captures)+len(c.selves)+f.member().Args+4)
 	env = append(env, c.captures...)
 	env = append(env, c.selves...)

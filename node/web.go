@@ -42,6 +42,8 @@ const (
 	maxHeaders        = 32 << 10
 	requestsPerSource = 30 // each second
 	requestsInAll     = 60
+
+	mostConnections = 400
 )
 
 // web serves the page to the owner, sockets for its screens, and web requests
@@ -94,10 +96,45 @@ func newWeb(n *Node, address string) (*web, error) {
 		rw.Header().Set("Content-Security-Policy", "default-src 'self'; font-src 'self' data:; img-src 'none'; frame-ancestors 'none'")
 		files.ServeHTTP(rw, r)
 	}))
-	w.server = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, MaxHeaderBytes: maxHeaders}
-	go w.server.Serve(listener)
+	// None of these limits are for a socket, which leaves the server's care.
+	w.server = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second,
+		WriteTimeout: 30*time.Second + answerLimit, IdleTimeout: time.Minute, MaxHeaderBytes: maxHeaders}
+	go w.server.Serve(&limitedListener{listener, make(chan struct{}, mostConnections)})
 	fmt.Fprintf(n.opt.Out, "Open this link to sign in. It works once: %s\n", w.link())
 	return w, nil
+}
+
+// limitedListener takes no more connections while there are many already. Each one
+// costs memory and an open file, and anyone may make them.
+type limitedListener struct {
+	net.Listener
+	open chan struct{}
+}
+
+type limitedConn struct {
+	net.Conn
+	once *sync.Once
+	open chan struct{}
+}
+
+func (l *limitedListener) Accept() (net.Conn, error) {
+	for {
+		conn, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		select {
+		case l.open <- struct{}{}:
+			return limitedConn{conn, new(sync.Once), l.open}, nil
+		default:
+			conn.Close()
+		}
+	}
+}
+
+func (c limitedConn) Close() error {
+	c.once.Do(func() { <-c.open })
+	return c.Conn.Close()
 }
 
 // link makes a new link to sign in with, replacing any unused one.
@@ -194,7 +231,7 @@ func (w *web) app(rw http.ResponseWriter, r *http.Request) {
 	// Anyone may ask, and every request is written to the log.
 	from, _ := netip.ParseAddrPort(r.RemoteAddr)
 	w.mu.Lock()
-	allowed := w.limit.allow(from.Addr().Unmap(), time.Now())
+	allowed := w.limit.allow(from.Addr().Unmap(), time.Now(), 0)
 	w.mu.Unlock()
 	if !allowed {
 		rw.Header().Set("Retry-After", "1")
@@ -222,10 +259,9 @@ func (w *web) app(rw http.ResponseWriter, r *http.Request) {
 		delete(w.waiting, id)
 		w.mu.Unlock()
 	}()
-	req := webRequest{r.Method, r.URL.RequestURI(), headersOf(headers), data}
+	req := webRequest{r.Method, r.URL.RequestURI(), headersOf(headers), string(data)}
 	w.n.submit(body(bodyWebRequest, core.Int(id), req.value()))
-	select {
-	case resp := <-answer:
+	send := func(resp webResponse) {
 		for _, h := range resp.headers {
 			if !strings.EqualFold(h.name, "Set-Cookie") {
 				rw.Header().Add(h.name, h.value)
@@ -240,10 +276,20 @@ func (w *web) app(rw http.ResponseWriter, r *http.Request) {
 		}
 		rw.WriteHeader(resp.status)
 		io.WriteString(rw, resp.text)
+	}
+	select {
+	case resp := <-answer:
+		send(resp)
 	case <-time.After(answerLimit):
 		http.Error(rw, "The app did not answer.", http.StatusGatewayTimeout)
 	case <-r.Context().Done():
 	case <-w.n.quit:
+		select {
+		case resp := <-answer:
+			send(resp)
+		default:
+			http.Error(rw, "This node is stopping. What you sent may not have been saved.", http.StatusServiceUnavailable)
+		}
 	}
 }
 
@@ -311,6 +357,9 @@ func (w *web) send(id int64, message any) {
 		return
 	}
 	if m, isRecord := message.(map[string]any); isRecord {
+		if _, isMenu := m["apps"]; isMenu {
+			clear(s.views) // the browser may drop its view when the menu changes
+		}
 		if name, isScreen := m["app"].(string); isScreen {
 			view, err := json.Marshal(m["view"])
 			if err != nil {

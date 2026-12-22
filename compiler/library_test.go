@@ -30,7 +30,7 @@ String.padLeft 3 '0' "7" == "007"
 String.contains "lo w" "hello world" && not (String.contains "x" "hello")
 Bytes.toHex (Bytes.fromInt 4 258) == "00000102"
 Maybe.map Bytes.toHex (Bytes.fromHex "00fFa1") == Just "00ffa1"
-Bytes.fromHex "0g" == Nothing && Bytes.fromHex "abc" == Nothing
+Bytes.fromHex "0g" == Nothing && Bytes.fromHex "" == Just Bytes.empty && Maybe.map Bytes.toHex (Bytes.fromHex (String.repeat 70 "00" ++ String.repeat 70 "9F")) == Just (String.repeat 70 "00" ++ String.repeat 70 "9f") && Bytes.fromHex "abc" == Nothing
 Bytes.toString (Bytes.fromList [ 0xC0, 0x80 ]) == Nothing
 Bytes.toString (Bytes.fromList [ 0xED, 0xA0, 0x80 ]) == Nothing
 Bytes.toString (Bytes.fromString "é€🎉") == Just "é€🎉"
@@ -69,6 +69,23 @@ Codec.bool.decode (Codec.bool.encode True) == Ok True
 (Codec.dict Codec.string Codec.int).decode ((Codec.dict Codec.string Codec.int).encode (Dict.singleton "a" 1)) == Ok (Dict.singleton "a" 1)
 new.decode (old.encode { a = 1 }) == Ok { a = 1, b = "none" }
 new.decode (VRecord [ ( "b", VText "x" ) ]) == Err "missing field a"
+Result.map BigDict.toList (table.decode (table.encode big)) == Ok (BigDict.toList big)
+Result.map BigDict.toList (table.decode (list.encode (BigDict.toList big))) == Ok (BigDict.toList big)
+Result.map BigDict.toList (table.decode (list.encode (List.reverse (BigDict.toList big)))) == Ok (BigDict.toList big)
+Result.map BigDict.toList (table.decode (list.encode [])) == Ok []
+BigDict.get 637 kept == Just (637 * 2) && BigDict.get 1000 kept == Nothing && BigDict.member 0 kept && not (BigDict.member -1 kept)
+BigDict.toList (BigDict.insert 637 1 kept) == BigDict.toList (BigDict.insert 637 1 big)
+BigDict.toList (List.foldl BigDict.remove kept (List.range 0 998)) == [ ( 999, 1998 ) ]
+BigDict.toList (List.foldl BigDict.remove kept (List.range 0 999)) == []
+BigDict.toList (List.foldl (\n d -> BigDict.insert n n d) (List.foldl BigDict.remove kept (List.range 0 999)) (List.range 0 99)) == List.map (\n -> ( n, n )) (List.range 0 99)
+table.encode kept == table.encode (Result.withDefault BigDict.empty (table.decode (table.encode kept)))
+Value.toBytes (table.encode kept) == Value.toBytes (list.encode (BigDict.toList big))
+Json.encode (table.encode (BigDict.fromList [ ( 1, 2 ) ])) == "[[1,2]]"
+Result.map BigDict.toList (words.decode (table.encode big)) == Ok (Dict.toList (Dict.fromList (List.map (\( k, v ) -> ( String.fromInt k, v )) (BigDict.toList big))))
+(Codec.bigDict Codec.int Codec.string).decode (table.encode big) == Err "expected text"
+(Codec.bigDict Codec.string Codec.int).decode (table.encode big) == Err "expected text"
+List.length (Table.sample 5 (Table.fromSorted (List.range 0 9999 |> List.map (\n -> ( n, n ))))) >= 12
+List.map Tuple.first (Table.sample 9999 (Table.fromSorted (List.range 0 9999 |> List.map (\n -> ( n, n ))))) == List.range 0 9999
 (Codec.oneOf [ new, Codec.map (\n -> { a = n, b = "" }) .a Codec.int ]).decode (VInt 7) == Ok { a = 7, b = "" }
 `
 
@@ -82,6 +99,19 @@ sample =
         , ( "l", VList [ VInt 1, VBytes (Bytes.fromList [ 0, 255 ]) ] )
         , ( "b", VList [ VVariant "True" [], VVariant "Nothing" [], VVariant "V" [ VInt 3 ] ] )
         ]
+
+table : Codec (BigDict Int Int)
+table = Codec.bigDict Codec.int Codec.int
+
+list : Codec (List ( Int, Int ))
+list = Codec.list (Codec.pair Codec.int Codec.int)
+
+-- The same keys as text, which sort in another way.
+words : Codec (BigDict String Int)
+words = Codec.bigDict (Codec.map String.fromInt (\_ -> 0) Codec.int) Codec.int
+
+kept : BigDict Int Int
+kept = Result.withDefault BigDict.empty (table.decode (table.encode big))
 
 old : Codec { a : Int }
 old = Codec.record (\a -> { a = a }) |> Codec.field "a" .a Codec.int |> Codec.done
@@ -122,6 +152,8 @@ func TestModules(t *testing.T) {
 		"Loop":       "module Loop exposing (..)\nimport Loop\n",
 		"Bad":        "module Bad exposing (x)\nx = 1\n",
 		"Wrong":      "module Wrong exposing (x)\nx : Int\nx = \"a\"\n",
+		"Core":       "mul : Int -> Int -> Int\nmul a b = a + b\n",
+		"Core.Util":  "x : Int\nx = 1\n",
 		"Two":        "module Two exposing (area)\narea : Int\narea = 1\n",
 	}
 	read := func(name string) (string, bool) { src, ok := files[name]; return src, ok }
@@ -136,6 +168,9 @@ func TestModules(t *testing.T) {
 		{"import Bad\nmain = 1", "Bad.earth:2:1: `x` is exposed, so it needs a type annotation."},
 		{"import Wrong\nmain = 1", "Wrong.earth:3:5: The body of `x` is `String`"},
 		{"import Shapes exposing (area)\nimport Two exposing (area)\nmain = area", "could mean"},
+		{"import Core.Util\nmain = 1", "Core/Util.earth:1:1: A module may not be called `Core.Util`."},
+		{"module Core exposing (..)\nmul : Int -> Int -> Int\nmul a b = a + b", "A module may not be called `Core`."},
+		{"import Core\nmain = Core.mul 6 7", "Core.earth:1:1: A module may not be called `Core`."},
 		{"main = Core.length", "cannot find anything called `Core.length`"},
 		{"module List exposing (..)\nx : Int\nx = 1", "already has a module called `List`"}, {"module List exposing (..)\nx : Int\nx = Core.length", "Core.length"},
 		{"map f = f\nmain = map 1 + List.length [ 1 ]", ""},

@@ -11,7 +11,11 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/akhilcacharya/earthling/core"
 )
@@ -22,6 +26,8 @@ const (
 	maxBatch       = 64
 	snapshotEvents = 1000
 	snapshotEvery  = 10 * time.Second
+
+	mostPending = 64 << 20 // bytes of boxes to hold before looking for dead ones
 )
 
 // machine runs the pure part: events in, effects out. A live node and a replay
@@ -30,12 +36,15 @@ type machine struct {
 	ev      *core.Evaluator
 	value   core.Value           // the Machine, once created
 	pending map[core.Hash][]byte // boxes not yet in the store
+	held    int                  // bytes of those, or a little more
+	most    int                  // look for dead boxes once held passes this
+	least   int                  // most never goes below this
 	number  int64                // of the last event
 	cost    int64                // of every event so far
 }
 
 func newMachine(cache int, load func(core.Hash) ([]byte, error)) *machine {
-	m := &machine{pending: map[core.Hash][]byte{}}
+	m := &machine{pending: map[core.Hash][]byte{}, most: mostPending, least: mostPending}
 	m.ev = &core.Evaluator{CacheLimit: cache, Load: func(h core.Hash) ([]byte, error) {
 		if data, ok := m.pending[h]; ok {
 			return data, nil
@@ -67,9 +76,7 @@ func (m *machine) step(number int64, record []byte) (effects []core.Value, halte
 	if err != nil {
 		return nil, nil, err
 	}
-	for h, data := range boxes {
-		m.pending[h] = data
-	}
+	m.hold(boxes)
 	m.number = number
 	if m.value == nil {
 		return nil, nil, m.create(t.Fields[0])
@@ -97,11 +104,48 @@ func (m *machine) step(number int64, record []byte) (effects []core.Value, halte
 		return nil, nil, fmt.Errorf("a step gave the wrong shape: %w", r.err)
 	}
 	m.value = pair[0]
-	for h, data := range m.ev.New {
-		m.pending[h] = data
-	}
+	m.hold(m.ev.New)
 	clear(m.ev.New)
-	return effects, nil, nil
+	if m.held > m.most {
+		err = m.forget()
+	}
+	return effects, nil, err
+}
+
+func (m *machine) hold(boxes map[core.Hash][]byte) {
+	for h, data := range boxes {
+		m.pending[h] = data
+		m.held += len(data)
+	}
+}
+
+// living gives the state's hash, and its saved form and every pending box it leads to.
+// Anything a saved box leads to was saved with it, so it stops at boxes that are not
+// pending.
+func (m *machine) living() (core.Hash, map[core.Hash][]byte, error) {
+	hash, data := m.hash()
+	keep := map[core.Hash][]byte{}
+	err := reach(hash, keep, func(h core.Hash) ([]byte, error) {
+		if h == hash {
+			return data, nil
+		}
+		return m.pending[h], nil
+	})
+	return hash, keep, err
+}
+
+// forget drops pending boxes that the state has no more use for. An app that keeps a
+// large value in one piece makes a new copy with every event.
+func (m *machine) forget() error {
+	hash, keep, err := m.living()
+	if err != nil {
+		return err
+	}
+	delete(keep, hash)
+	m.pending, m.held = map[core.Hash][]byte{}, 0
+	m.hold(keep)
+	m.most = max(m.least, 2*m.held)
+	return nil
 }
 
 // create starts the kernel named by the first event.
@@ -154,6 +198,7 @@ type snapshot struct {
 	Number int64
 	Hash   core.Hash
 	Cost   int64
+	Time   int64 // of that event; 0 in a snapshot from before this was kept
 }
 
 func readSnapshot(dir string) (*snapshot, error) {
@@ -165,23 +210,28 @@ func readSnapshot(dir string) (*snapshot, error) {
 		return nil, err
 	}
 	s := &snapshot{}
-	var text string
-	if _, err := fmt.Sscanf(string(data), "%s %d %d\n", &text, &s.Number, &s.Cost); err != nil {
-		return nil, fmt.Errorf("the snapshot file is damaged: %w", err)
+	damaged := errors.New("the snapshot file is damaged")
+	fields := strings.Fields(string(data))
+	if len(fields) < 3 || len(fields) > 4 || len(fields[0]) != 2*len(s.Hash) {
+		return nil, damaged
 	}
-	if n, err := hex.Decode(s.Hash[:], []byte(text)); err != nil || n != len(s.Hash) {
-		return nil, errors.New("the snapshot file is damaged")
+	if _, err := hex.Decode(s.Hash[:], []byte(fields[0])); err != nil {
+		return nil, damaged
+	}
+	for i, to := range []*int64{&s.Number, &s.Cost, &s.Time}[:len(fields)-1] {
+		if *to, err = strconv.ParseInt(fields[i+1], 10, 64); err != nil {
+			return nil, damaged
+		}
 	}
 	return s, nil
 }
 
 // Init makes a new node whose first event holds the kernel.
 func Init(dir string, kernel *Package) error {
-	if _, err := os.Stat(filepath.Join(dir, "log")); err == nil {
-		return fmt.Errorf("%s already holds a node", dir)
-	}
-	if err := os.MkdirAll(filepath.Join(dir, "log"), 0o700); err != nil {
+	if empty, err := logIsEmpty(filepath.Join(dir, "log")); err != nil {
 		return err
+	} else if !empty {
+		return fmt.Errorf("%s already holds a node", dir)
 	}
 	event := eventValue(1, time.Now().UnixMilli(), randomBytes(), body(bodyCreated, core.Box{Hash: kernel.Root}))
 	record := encodeRecord(event, kernel.Boxes)
@@ -189,11 +239,31 @@ func Init(dir string, kernel *Package) error {
 	if _, _, err := newMachine(0, noStore).step(1, record); err != nil {
 		return err
 	}
+	if err := os.MkdirAll(filepath.Join(dir, "log"), 0o700); err != nil {
+		return err
+	}
 	l, err := openLog(filepath.Join(dir, "log"), 1, 0)
 	if err != nil {
 		return err
 	}
-	return errors.Join(l.append(1, [][]byte{record}), l.file.Close(), syncDir(dir))
+	v := versions{core: core.Version, contract: contractVersion}
+	return errors.Join(v.write(dir), l.append(1, [][]byte{record}), l.file.Close(), syncDir(dir))
+}
+
+// logIsEmpty is whether nothing was ever written to a log. One that has a damaged first
+// event is not empty.
+func logIsEmpty(dir string) (bool, error) {
+	starts, err := segments(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	}
+	for _, first := range starts {
+		info, err := os.Stat(segmentPath(dir, first))
+		if err != nil || info.Size() > 0 {
+			return false, err
+		}
+	}
+	return err == nil, err
 }
 
 func randomBytes() []byte {
@@ -235,6 +305,7 @@ type Node struct {
 	asks     chan func()
 	last     int64 // time of the last event
 	saved    snapshot
+	versions *versions
 	savedAt  time.Time
 	clock    *clock
 	web      *web
@@ -254,13 +325,23 @@ func Open(dir string, opt Options) (*Node, error) {
 	}
 	n := &Node{dir: dir, opt: opt, inputs: make(chan input, 256), quit: make(chan struct{}),
 		stopped: make(chan struct{}), asks: make(chan func()), savedAt: time.Now(), buildLimit: buildLimit}
-	if _, err := os.Stat(filepath.Join(dir, "log")); err != nil {
+	if empty, err := logIsEmpty(filepath.Join(dir, "log")); err != nil {
+		return nil, err
+	} else if empty {
 		return nil, fmt.Errorf("%s does not hold a node. Make one with earthling init", dir)
 	}
 	var err error
+	if n.versions, err = readVersions(dir); err != nil {
+		return nil, err
+	}
 	if n.store, err = openStore(filepath.Join(dir, "store.db")); err != nil {
 		return nil, err
 	}
+	defer func() {
+		if n.log == nil { // it did not open
+			n.store.db.Close()
+		}
+	}()
 	n.m = newMachine(opt.BoxCache, n.store.get)
 	snap, err := readSnapshot(dir)
 	if err != nil {
@@ -278,7 +359,7 @@ func Open(dir string, opt Options) (*Node, error) {
 		if n.m.value, err = core.Decode(data); err != nil {
 			return nil, err
 		}
-		n.m.number, n.m.cost = snap.Number, snap.Cost
+		n.m.number, n.m.cost, n.last = snap.Number, snap.Cost, snap.Time
 		n.saved = *snap
 		from = snap.Number + 1
 	}
@@ -287,11 +368,32 @@ func Open(dir string, opt Options) (*Node, error) {
 		_, _, err := n.m.step(number, data)
 		return err
 	})
-	if err != nil {
+	if bad := (*damage)(nil); errors.As(err, &bad) {
+		return nil, fmt.Errorf("%w. To go on from the event before it, use earthling repair", err)
+	} else if err != nil {
 		return nil, err
 	}
 	if next < from {
 		return nil, fmt.Errorf("the log ends at event %d, before the snapshot at %d", next-1, from-1)
+	}
+	if n.m.value == nil {
+		return nil, fmt.Errorf("%s does not hold a node, as its first event was never written in full", dir)
+	}
+	starts, err := segments(filepath.Join(dir, "log"))
+	if err != nil {
+		return nil, err
+	}
+	if cut, err := setAside(segmentPath(filepath.Join(dir, "log"), starts[len(starts)-1]), good, next); err != nil {
+		return nil, err
+	} else if cut > 0 {
+		opt.Log.Printf("the log ends in %d bytes that are not a whole event, as after a crash. They are now in a file beside it, and event %d is the last", cut, next-1)
+	}
+	was := n.versions.core
+	if err := n.versions.takeOver(dir, snap); err != nil {
+		return nil, err
+	}
+	if was != n.versions.core {
+		opt.Log.Printf("this node moves from core version %d to %d. A replay now starts from event %d", was, n.versions.core, n.versions.base.Number)
 	}
 	if n.log, err = openLog(filepath.Join(dir, "log"), next, good); err != nil {
 		return nil, err
@@ -349,12 +451,14 @@ func (n *Node) ask(f func()) bool {
 // Run starts the drivers and handles events until Stop or a fault.
 func (n *Node) Run() error {
 	defer close(n.stopped)
+	// Before anything else can come in, as apps get ready for a new start when they hear
+	// of it. The network app must not use sessions from before.
+	n.inputs <- input{body: body(bodyBooted)}
 	if err := n.startDrivers(); err != nil {
 		n.stopDrivers()
 		return err
 	}
 	defer n.stopDrivers()
-	go n.submit(body(bodyBooted))
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	for {
@@ -374,7 +478,7 @@ func (n *Node) Run() error {
 				return err
 			}
 			if n.m.number-n.saved.Number >= snapshotEvents {
-				if err := n.snapshot(); err != nil {
+				if err := n.trySnapshot(); err != nil {
 					return err
 				}
 			}
@@ -382,7 +486,7 @@ func (n *Node) Run() error {
 			f()
 		case <-tick.C:
 			if time.Since(n.savedAt) >= snapshotEvery && n.m.number > n.saved.Number {
-				if err := n.snapshot(); err != nil {
+				if err := n.trySnapshot(); err != nil {
 					return err
 				}
 			}
@@ -408,7 +512,7 @@ func (n *Node) handle(batch []input) error {
 	var records [][]byte
 	var kept []input
 	for _, in := range batch {
-		n.last = max(n.last, n.clock.now())
+		n.last = n.clock.now()
 		number := first + int64(len(records))
 		record := encodeRecord(eventValue(number, n.last, randomBytes(), in.body), in.boxes)
 		if len(record) > maxEvent {
@@ -459,15 +563,18 @@ func (n *Node) refused(b core.Value) {
 	switch t.Tag {
 	case bodyWebRequest:
 		n.web.respond(r.int(t.Fields[0]), webResponse{status: 500, text: "The node could not handle this request."})
+	case bodySocketMessage:
+		n.web.send(r.int(t.Fields[0]), map[string]any{"failed": true})
 	case bodyCommanded:
-		n.commands.done(r.int(t.Fields[0]), "", errors.New("the kernel halted, so nothing was changed"))
+		// A kernel has no case for a command that came after it.
+		n.commands.done(r.int(t.Fields[0]), "", errors.New("the kernel halted, so nothing was changed. If it is older than this program, use earthling replace-kernel first"))
 	}
 }
 
 func (n *Node) release(e core.Value) error {
 	t, isTagged := e.(*core.Tagged)
 	if !isTagged {
-		return fmt.Errorf("%s is not an effect", core.Show(e))
+		return fmt.Errorf("%s is not an effect", brief(e))
 	}
 	var r reader
 	fields := func(want int) []core.Value { return r.tagged(t, want) }
@@ -488,7 +595,7 @@ func (n *Node) release(e core.Value) error {
 		}
 	case effectSocketSend:
 		f := fields(2)
-		if id, message := r.int(f[0]), r.json(f[1]); r.err == nil {
+		if id, message := r.int(f[0]), r.message(f[1]); r.err == nil {
 			n.web.send(id, message)
 		}
 	case effectSocketClose:
@@ -507,12 +614,12 @@ func (n *Node) release(e core.Value) error {
 		}
 	case effectPrint:
 		if words := r.text(fields(1)[0]); r.err == nil {
-			fmt.Fprintln(n.opt.Out, words)
+			fmt.Fprintln(n.opt.Out, printable(words))
 		}
 	case effectCommandDone:
 		f := fields(2)
 		id, result := r.int(f[0]), r.tagged(f[1], 1)
-		words := r.text(result[0])
+		words := printable(r.text(result[0]))
 		if r.err != nil {
 			break
 		}
@@ -532,29 +639,46 @@ func (n *Node) release(e core.Value) error {
 	return r.err
 }
 
+// printable takes out what could give a terminal orders.
+func printable(words string) string {
+	return strings.Map(func(c rune) rune {
+		if unicode.IsControl(c) && c != '\n' && c != '\t' {
+			return -1
+		}
+		return c
+	}, words)
+}
+
+// trySnapshot is for a node that goes on running. When too many files are open there
+// will be a better time.
+func (n *Node) trySnapshot() error {
+	err := n.snapshot()
+	if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) {
+		n.opt.Log.Printf("no snapshot for now: %v", err)
+		return nil
+	}
+	return err
+}
+
 // snapshot saves the state and every new box it needs, and forgets the rest.
 func (n *Node) snapshot() error {
 	n.savedAt = time.Now()
-	hash, data := n.m.hash()
-	if n.saved.Number == n.m.number && n.saved.Hash == hash {
+	if n.saved.Number == n.m.number {
 		return nil
 	}
-	n.m.pending[hash] = data
-	keep := map[core.Hash][]byte{}
-	// Anything a saved box leads to was saved with it, so stop at boxes that are
-	// not pending.
-	err := reach(hash, keep, func(h core.Hash) ([]byte, error) { return n.m.pending[h], nil })
+	hash, keep, err := n.m.living()
 	if err != nil {
 		return err
 	}
 	if err := n.store.put(keep); err != nil {
 		return fmt.Errorf("writing the store: %w", err)
 	}
-	s := snapshot{n.m.number, hash, n.m.cost}
-	if err := writeFile(filepath.Join(n.dir, "snapshot"), fmt.Appendf(nil, "%x %d %d\n", s.Hash, s.Number, s.Cost)); err != nil {
+	s := snapshot{n.m.number, hash, n.m.cost, n.last}
+	if err := writeFile(filepath.Join(n.dir, "snapshot"), fmt.Appendf(nil, "%x %d %d %d\n", s.Hash, s.Number, s.Cost, s.Time)); err != nil {
 		return fmt.Errorf("writing the snapshot: %w", err)
 	}
 	clear(n.m.pending)
+	n.m.held = 0
 	n.saved = s
 	return nil
 }
@@ -564,6 +688,7 @@ func (n *Node) Close() error { return errors.Join(n.log.file.Close(), n.store.db
 
 // ReplayResult compares a replay with what the node itself had.
 type ReplayResult struct {
+	From          int64 // the event whose saved state it started from; 0 if it ran them all
 	Events        int64
 	Hash          core.Hash
 	Cost          int64
@@ -571,16 +696,43 @@ type ReplayResult struct {
 	SnapshotMatch bool
 }
 
-// Replay rebuilds the state from the log alone, and checks it against the
-// snapshot on the way. It changes nothing.
+// Replay rebuilds the state from the log, and checks it against the snapshot on the
+// way. It starts from the first event, or from the state in which this core version took
+// over. It changes nothing.
 func Replay(dir string) (*ReplayResult, error) {
 	snap, err := readSnapshot(dir)
 	if err != nil {
 		return nil, err
 	}
+	v, err := readVersions(dir)
+	if err != nil {
+		return nil, err
+	}
+	if v.core != core.Version {
+		return nil, fmt.Errorf("this node last ran on core version %d, and this program has version %d, which would not give the same state. Run the node with it once; after that a replay starts from there", v.core, core.Version)
+	}
 	m := newMachine(0, noStore)
-	out := &ReplayResult{}
-	_, _, err = readLog(filepath.Join(dir, "log"), 1, func(number int64, data []byte) error {
+	out := &ReplayResult{From: v.base.Number}
+	if out.From > 0 {
+		store, err := openStore(filepath.Join(dir, "store.db"))
+		if err != nil {
+			return nil, fmt.Errorf("this replay needs a state from the store: %w", err)
+		}
+		defer store.db.Close()
+		m = newMachine(0, store.get)
+		data, err := store.get(v.base.Hash)
+		if err != nil {
+			return nil, fmt.Errorf("the state after event %d: %w", out.From, err)
+		}
+		if m.value, err = core.Decode(data); err != nil {
+			return nil, err
+		}
+		m.number, m.cost = v.base.Number, v.base.Cost
+		if snap != nil && *snap == v.base {
+			out.SnapshotAt, out.SnapshotMatch = snap.Number, true
+		}
+	}
+	_, _, err = readLog(filepath.Join(dir, "log"), out.From+1, func(number int64, data []byte) error {
 		if _, _, err := m.step(number, data); err != nil {
 			return fmt.Errorf("event %d: %w", number, err)
 		}
@@ -597,12 +749,16 @@ func Replay(dir string) (*ReplayResult, error) {
 	if m.value == nil {
 		return nil, errors.New("the log is empty")
 	}
+	if snap != nil && out.SnapshotAt == 0 {
+		return nil, fmt.Errorf("the log ends at event %d, before the snapshot at %d", m.number, snap.Number)
+	}
 	out.Events, out.Cost = m.number, m.cost
 	out.Hash, _ = m.hash()
 	return out, nil
 }
 
-// Sweep deletes boxes that the snapshot cannot reach. The node must be stopped.
+// Sweep deletes boxes that neither the snapshot nor the start of a replay can reach. The
+// node must be stopped.
 func Sweep(dir string) (int, error) {
 	n, err := Open(dir, Options{})
 	if err != nil {
@@ -615,6 +771,11 @@ func Sweep(dir string) (int, error) {
 	found := map[core.Hash][]byte{}
 	if err := reach(n.saved.Hash, found, n.store.get); err != nil {
 		return 0, err
+	}
+	if n.versions.base.Number > 0 {
+		if err := reach(n.versions.base.Hash, found, n.store.get); err != nil {
+			return 0, err
+		}
 	}
 	keep := map[core.Hash]bool{}
 	for h := range found {

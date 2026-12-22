@@ -1,4 +1,4 @@
-module Http exposing (FetchError(..), Request, Response, formFields, get, html, json, notFound, page, redirect, text)
+module Http exposing (FetchError(..), Request, Response, formFields, get, html, json, notFound, page, redirect, text, unescape)
 
 {-| Web requests and responses. -}
 
@@ -111,6 +111,9 @@ formFields body =
             []
 
 
+{-| Text from a form or an address, with each %20 and + turned back into what it stands
+for. In a path a + is just that, so write it as %2B first.
+-}
 unescape : String -> Maybe String
 unescape words =
     let

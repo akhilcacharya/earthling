@@ -241,7 +241,7 @@ func (d *desk) step(b core.Value, boxes map[core.Hash][]byte) {
 				d.t.Fatal(r.text(result.Fields[0]))
 			}
 		case effectSocketSend:
-			m := r.json(e.Fields[1]).(map[string]any)
+			m := r.message(e.Fields[1]).(map[string]any)
 			if apps, isList := m["apps"].([]any); isList {
 				d.apps = nil
 				for _, app := range apps {
@@ -547,7 +547,7 @@ func TestGivenAppReplaces(t *testing.T) {
 	d.step(body(bodyCommanded, core.Int(1), core.Tag(2, core.Bytes("tab"))), nil)
 	d.forward("tab", "", giveTab1)
 	d.build()
-	d.open("new app").shows("You once had an app called tab. Its saved data will be deleted.", "Do nothing outside its own screen.")
+	d.open("new app").shows("You once had an app called tab. This one starts afresh, and what that one saved is still kept.", "Do nothing outside its own screen.")
 }
 
 func TestGivenAppGetsNoControl(t *testing.T) {

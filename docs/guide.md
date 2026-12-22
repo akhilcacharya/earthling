@@ -56,7 +56,8 @@ flowchart LR
 Steps 3 to 5 are pure calculation: the same event on the same state always gives the same answer. That has three useful results:
 
 - **A crash is harmless.** Kill the process at any moment and start it again. It loads its last snapshot, runs the events logged since, and is back where it was.
-- **You can check it.** `earthling replay` runs the whole log from the first event and compares the result with the saved state, down to one hash.
+- **A damaged log is not the end.** If the disk itself went wrong, the node says which event is damaged. `earthling repair` cuts the log off before it and keeps what it cut in a file beside it.
+- **You can check it.** `earthling replay` runs the whole log and compares the result with the saved state, down to one hash.
 - **A runaway app stops.** Work is counted in units, not seconds. An app that loops forever uses up its share, that one event is dropped, and everything else carries on.
 
 The browser page is a fixed program that draws whatever the node sends it and reports your clicks back. An app never sends it any code.
@@ -69,7 +70,7 @@ A new app can keep its own state and draw its own page, and nothing else. Everyt
 | --- | --- |
 | `Timers` | Ask to be woken at a time |
 | `WebServe` | Answer visitors at its own address on your node |
-| `WebFetch example.com` | Fetch from the hosts you name, and no others |
+| `WebFetch example.com` | Fetch from the hosts you name, and no others. A public name that leads to an address in your home is refused |
 | `Talk network` | Send messages to one other app; naming the network app means your friends |
 | `PeerLink` | Send and receive raw packets; only the network app needs it |
 | `Console` | Read lines typed in the terminal and print there |
@@ -79,6 +80,10 @@ A new app can keep its own state and draw its own page, and nothing else. Everyt
 An app without the grant can still ask. The kernel refuses, and the refusal shows on your screen.
 
 Upgrades are all or nothing. The new version must be able to read the old version's saved state, or the kernel keeps the old one and says why. The kernel can itself be replaced the same way, while it runs.
+
+This does not depend on how much an app holds. A `BigDict` is always in its saved form, so the new version takes it over as it is and reads each old entry when it needs it. The kernel tries about a thousand entries, spread over the table, before it accepts the new version.
+
+A removed app leaves its data behind until you purge it. `install --restore` picks it up again.
 
 **The limit:** a grant controls what an app can reach, not how much disk it fills. Install apps from people you know.
 

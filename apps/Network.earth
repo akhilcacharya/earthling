@@ -56,6 +56,9 @@ type alias Model =
   - `wentBack` is the last gap that we have filled at the peer's request.
   - `dropped` counts messages that found the outbox full.
   - `sentTo` is the last part that is on its way. Beyond it nothing was sent yet.
+  - `calledAt` is when the newest handshake from this peer was made, by its own clock.
+  - `wokeAt` is the last part that had a number when this node started, until the peer
+    has said what it received, and -1 after that.
 
 -}
 type alias Peer =
@@ -89,6 +92,8 @@ type alias Peer =
     , nextTry : Int
     , calls : List Call
     , sessions : List Session
+    , calledAt : Time
+    , wokeAt : Int
     }
 
 
@@ -244,7 +249,8 @@ act msg step =
         Awake ->
             -- What came before may have been restored from a copy, and no key may
             -- ever seal two things under one number. So agree on new keys.
-            set { model | timerAt = 0, keepAt = 0, peers = List.map (\peer -> { peer | sessions = [], calls = [], asking = True, tries = 0, nextTry = 0 }) model.peers }
+            -- For the same reason, a peer may hold parts that we do not remember.
+            set { model | timerAt = 0, keepAt = 0, peers = List.map (\peer -> { peer | sessions = [], calls = [], asking = True, tries = 0, nextTry = 0, wokeAt = peer.sentUpTo }) model.peers }
 
         Due ->
             due { step | model = { model | timerAt = 0 } }
@@ -280,7 +286,7 @@ act msg step =
             step |> changePeer id (\peer -> { peer | called = String.left 40 text }) |> announce
 
         RelayClicked id ->
-            set { model | relay = id, about = model.about + 1 }
+            set { model | relay = id, about = newer step }
 
         PassingClicked ->
             set { model | relaying = not model.relaying }
@@ -377,6 +383,14 @@ withPeer id use step =
             step
 
 
+{-| The next count for what we say about ourselves. It follows the clock, so that it is
+new to every peer even after we were restored from a copy.
+-}
+newer : Step -> Int
+newer step =
+    max (step.model.about + 1) step.now
+
+
 proven : Peer -> Maybe Session
 proven peer =
     List.head (List.filter .proven peer.sessions)
@@ -456,7 +470,7 @@ titleOf model peer =
     else if peer.says == "" then
         spoken peer.id
 
-    else if List.any (\other -> other.id /= peer.id && (other.says == peer.says || other.called == peer.says)) model.peers || peer.says == model.name then
+    else if List.any (\other -> other.id /= peer.id && (other.says == peer.says || String.trim other.called == peer.says)) model.peers || peer.says == model.name then
         peer.says ++ " (" ++ spoken peer.id ++ ")"
 
     else
@@ -502,7 +516,7 @@ changeKeys step =
                 | secret = secret
                 , history = history
                 , oldSeals = List.take 8 (sealSecret model.secret :: model.oldSeals)
-                , about = model.about + 1
+                , about = newer step
                 , invitation = ""
                 , problem = "This node has new keys. Each peer hears of them by itself."
                 , peers = List.map (\peer -> { peer | calls = [] }) model.peers
@@ -550,7 +564,7 @@ makeRecovery step =
         | model =
             { model
                 | history = history
-                , about = model.about + 1
+                , about = newer step
                 , problem = ""
                 , recovery = "earthling-recovery:" ++ Bytes.toHex (Value.toBytes text)
             }
@@ -651,7 +665,7 @@ saveSettings step =
         step
 
     else
-        announce { step | model = { model | name = name, address = address, about = model.about + 1, keepAt = 0, problem = "" } }
+        announce { step | model = { model | name = name, address = address, about = newer step, keepAt = 0, problem = "" } }
 
 
 invite : Step -> Step
@@ -748,7 +762,7 @@ accept step =
                                     ( peer, next ) =
                                         newPeer history sealKey address step
                                 in
-                                add { peer | relay = relay, token = token, says = String.left 40 name, asking = True } next
+                                add { peer | relay = relay, token = token, says = String.left 40 (String.trim name), asking = True } next
 
                 Err _ ->
                     problem "That is not an invitation."
@@ -793,6 +807,8 @@ newPeer history sealKey address step =
       , nextTry = 0
       , calls = []
       , sessions = []
+      , calledAt = 0
+      , wokeAt = -1
       }
     , next
     )
@@ -954,6 +970,17 @@ cardId value =
             Bytes.empty
 
 
+{-| How many key changes a card speaks of, before anything is checked. -}
+keysOn : Value -> Int
+keysOn value =
+    case value of
+        VList (_ :: (VInt skip) :: (VList changes) :: _) ->
+            skip + List.length changes
+
+        _ ->
+            0
+
+
 {-| Read a card and check every signature that is new to us. `held` is the history
 of keys we know for that node.
 -}
@@ -1020,14 +1047,33 @@ meet card peer =
                 Known { peer | sealKey = card.sealKey }
 
         Keys.Newer ->
-            -- Whoever holds the old keys may hold the sessions made with them too.
-            Changed { peer | history = card.history, sealKey = card.sealKey, disputed = False, sessions = [], calls = [], asking = True, tries = 0, nextTry = 0 }
+            if peer.disputed && not (settles peer.history card.history) then
+                Refused peer
+
+            else
+                -- Whoever holds the old keys may hold the sessions made with them too.
+                Changed { peer | history = card.history, sealKey = card.sealKey, disputed = False, sessions = [], calls = [], asking = True, tries = 0, nextTry = 0 }
 
         Keys.Older ->
             Refused peer
 
         Keys.Disputed ->
             Refused { peer | disputed = True, sessions = [], calls = [], asking = False }
+
+
+{-| Whether newer keys end a dispute. More changes by the same hand prove nothing, as
+either side can make those. A recovery key does.
+-}
+settles : Keys.History -> Keys.History -> Bool
+settles held shown =
+    let
+        added =
+            List.drop (Keys.size held) shown.changes
+
+        isContinued =
+            Keys.compare held { shown | changes = List.take (Keys.size held) shown.changes } == Keys.Same
+    in
+    not isContinued || List.any .byRecovery added
 
 
 {-| Believe the rest of a card, which must have come from the peer just now. -}
@@ -1050,6 +1096,7 @@ believe model card peer =
                     , sessions = []
                     , told = 0
                     , knows = 0
+                    , wokeAt = -1
                 }
 
             else
@@ -1085,13 +1132,16 @@ numberFrom start parts =
 -- SENDING
 
 
-prologue : Bytes
-prologue =
-    Bytes.fromString "earthling 2"
+{-| Both sides must agree on this. It holds the id of the session, so that a stranger
+cannot send an old first message again under an id that is in use.
+-}
+prologue : Bytes -> Bytes
+prologue id =
+    Bytes.fromString "earthling 3" ++ id
 
 
 {-| Every packet stays under 1200 bytes, so that it passes whole through any
-network, also inside another packet.
+network, also inside another packet. Only a long history of keys takes more.
 -}
 roomForParts : Int
 roomForParts =
@@ -1215,7 +1265,9 @@ partsAfter number parts =
             []
 
 
-{-| The parts that may go out now. -}
+{-| The parts that may go out now. None may until a peer has said, since we started,
+what it received.
+-}
 ready : Peer -> List Part
 ready peer =
     let
@@ -1234,7 +1286,11 @@ ready peer =
                 [] ->
                     []
     in
-    pick (partsAfter peer.sentTo peer.outbox)
+    if peer.wokeAt >= 0 then
+        []
+
+    else
+        pick (partsAfter peer.sentTo peer.outbox)
 
 
 {-| Send one packet with as many parts as fit, how far we have received, and news
@@ -1330,9 +1386,9 @@ call peer old =
             Bytes.left 8 random
 
         payload =
-            Value.toBytes (VList [ writeCard step.model peer, VBytes peer.token ])
+            Value.toBytes (VList [ writeCard step.model peer, VBytes peer.token, VInt step.now ])
     in
-    case Noise.begin prologue ephemeral (sealSecret step.model.secret) peer.sealKey payload of
+    case Noise.begin (prologue id) ephemeral (sealSecret step.model.secret) peer.sealKey payload of
         Just ( hello, started ) ->
             step
                 |> put { peer | calls = List.take 4 ({ id = id, started = started } :: peer.calls) }
@@ -1512,18 +1568,11 @@ due step =
         isDue peer =
             isWaiting step.model peer && peer.nextTry > 0 && peer.nextTry <= step.now
 
-        tried =
+        dues =
             List.filter isDue step.model.peers
-                |> List.take mostAtOnce
-                |> List.foldl (\peer so -> withPeer peer.id attempt so) handed
 
-        handed =
-            case List.filter (\peer -> not (List.isEmpty peer.inbox)) step.model.peers of
-                peer :: _ ->
-                    handOn peer step
-
-                [] ->
-                    step
+        tried =
+            List.foldl (\peer so -> withPeer peer.id attempt so) step (List.take mostAtOnce dues)
 
         model =
             tried.model
@@ -1533,8 +1582,32 @@ due step =
             { tried | model = { model | keepAt = 0, keeps = model.keeps + 1 } }
             (List.map .id model.peers)
 
+    else if List.isEmpty dues then
+        handAny step
+
     else
+        -- Reading a message can take most of our budget, so that is for the next event.
         tried
+
+
+{-| Hand on what waits from one peer. Chance says which, so that a peer that sends
+without end cannot keep the others waiting.
+-}
+handAny : Step -> Step
+handAny step =
+    let
+        waiting =
+            List.filter (\peer -> not (List.isEmpty peer.inbox)) step.model.peers
+
+        pick =
+            modBy (max 1 (List.length waiting)) (Bytes.toInt (Bytes.left 4 step.random))
+    in
+    case List.drop pick waiting of
+        peer :: _ ->
+            handOn peer step
+
+        [] ->
+            step
 
 
 {-| Keep the way through our router open. Now and then also make sure that the peer
@@ -1615,12 +1688,26 @@ arrive way bytes step =
                         step
 
             _ ->
-                case List.filter (\peer -> List.any (\s -> s.id == id) peer.sessions) step.model.peers of
-                    peer :: _ ->
-                        sealedCame way id bytes peer step
+                -- Two peers may have sessions of one id, as the caller chooses it.
+                List.filter (\peer -> List.any (\s -> s.id == id) peer.sessions) step.model.peers
+                    |> firstOf (\peer -> sealedCame way id bytes peer step)
+                    |> Maybe.withDefault step
 
-                    [] ->
-                        step
+
+{-| The first answer there is. -}
+firstOf : (a -> Maybe b) -> List a -> Maybe b
+firstOf try items =
+    case items of
+        item :: rest ->
+            case try item of
+                Just answer ->
+                    Just answer
+
+                Nothing ->
+                    firstOf try rest
+
+        [] ->
+            Nothing
 
 
 {-| Keep the newest few of each kind apart, so that old copies of a first message,
@@ -1672,7 +1759,7 @@ called way id bytes step =
                     Nothing
 
                 secret :: rest ->
-                    case Noise.receive prologue secret bytes of
+                    case Noise.receive (prologue id) secret bytes of
                         Just theirs ->
                             Just theirs
 
@@ -1685,7 +1772,7 @@ called way id bytes step =
 
         Just theirs ->
             case Value.fromBytes theirs.payload of
-                Just (VList [ cardValue, VBytes token ]) ->
+                Just (VList [ cardValue, VBytes token, VInt calledAt ]) ->
                     if cardId cardValue == ownId model then
                         step
 
@@ -1693,27 +1780,41 @@ called way id bytes step =
                         case find (cardId cardValue) model of
                             Just peer ->
                                 let
+                                    -- A peer that has lost more than it knows needs all our keys again.
+                                    told card met =
+                                        if card.heard < met.told then
+                                            { met | knows = 0 }
+
+                                        else
+                                            met
+
                                     welcome card met =
-                                        if card.sealKey /= theirs.static || List.any (\s -> s.id == id) met.sessions then
+                                        if card.sealKey /= theirs.static then
                                             step
 
                                         else
-                                            admit way id cardValue theirs met step
+                                            { step | model = { model | tokens = List.filter (\t -> t /= token) model.tokens } }
+                                                |> admit way id cardValue theirs (told card { met | calledAt = calledAt })
                                 in
-                                case readCard (Just peer.history) cardValue of
-                                    Nothing ->
-                                        step
+                                if calledAt <= peer.calledAt && keysOn cardValue <= Keys.size peer.history then
+                                    -- An old copy, perhaps sent by a stranger to make us work.
+                                    step
 
-                                    Just card ->
-                                        case meet card peer of
-                                            Known met ->
-                                                welcome card met
+                                else
+                                    case readCard (Just peer.history) cardValue of
+                                        Nothing ->
+                                            step
 
-                                            Changed met ->
-                                                welcome card met
+                                        Just card ->
+                                            case meet card peer of
+                                                Known met ->
+                                                    welcome card met
 
-                                            Refused met ->
-                                                put met step
+                                                Changed met ->
+                                                    welcome card met
+
+                                                Refused met ->
+                                                    put met step
 
                             Nothing ->
                                 case ( List.member token model.tokens, readCard Nothing cardValue ) of
@@ -1730,7 +1831,7 @@ called way id bytes step =
                                                     next.model
 
                                                 fresh =
-                                                    { peer | says = card.name, relay = card.relay, route = way }
+                                                    { peer | says = card.name, relay = card.relay, route = way, calledAt = calledAt }
                                             in
                                             { next | model = { known | peers = known.peers ++ [ fresh ], tokens = List.filter (\t -> t /= token) known.tokens } }
                                                 |> admit way id cardValue theirs fresh
@@ -1807,7 +1908,7 @@ answered way id bytes peer step =
                             withSession session { heard | calls = [], token = Bytes.empty, asking = False, tries = 0, nextTry = 0, sentTo = acked heard }
                     in
                     step
-                        |> letter [ way ] 0 (answerBy step.now model peerNow)
+                        |> letter [ way ] (if peerNow.wokeAt >= 0 then 1 else 0) (answerBy step.now model peerNow)
                         |> announceIf (heard.says /= peer.says)
 
 
@@ -1837,8 +1938,8 @@ announceIf isChanged step =
         step
 
 
-{-| Open a packet of an agreed session, unless it is a repeat. -}
-sealedCame : Way -> Bytes -> Bytes -> Peer -> Step -> Step
+{-| Open a packet of an agreed session, unless it is a repeat or not from this peer. -}
+sealedCame : Way -> Bytes -> Bytes -> Peer -> Step -> Maybe Step
 sealedCame way id packet peer step =
     let
         head =
@@ -1861,7 +1962,7 @@ sealedCame way id packet peer step =
     in
     case Maybe.andThen open (List.head (List.filter (\s -> s.id == id) peer.sessions)) of
         Nothing ->
-            step
+            Nothing
 
         Just ( session, plain ) ->
             let
@@ -1888,16 +1989,17 @@ sealedCame way id packet peer step =
                     else
                         noted
             in
-            case ( Bytes.at 0 packet, plain ) of
-                ( 3, VList [ VInt theirReceived, VInt base, VInt flags, VInt heard, news, VList parts ] ) ->
-                    letterCame way { received = theirReceived, base = base, flags = flags, heard = heard, news = news, parts = parts } current step
-                        |> announceIf (current.says /= peer.says)
+            Just <|
+                case ( Bytes.at 0 packet, plain ) of
+                    ( 3, VList [ VInt theirReceived, VInt base, VInt flags, VInt heard, news, VList parts ] ) ->
+                        letterCame way { received = theirReceived, base = base, flags = flags, heard = heard, news = news, parts = parts } current step
+                            |> announceIf (current.says /= peer.says)
 
-                ( 4, VList [ VInt direction, VBytes other, VBytes inner, VText seenAt ] ) ->
-                    passOn direction other inner seenAt current (put current step)
+                    ( 4, VList [ VInt direction, VBytes other, VBytes inner, VText seenAt ] ) ->
+                        passOn direction other inner seenAt current (put current step)
 
-                _ ->
-                    step
+                    _ ->
+                        step
 
 
 type alias Letter =
@@ -1911,12 +2013,17 @@ letterCame way came old step =
             step.model
 
         isAhead =
-            came.received > old.sentUpTo
+            if old.wokeAt >= 0 then
+                came.received > old.wokeAt
+
+            else
+                came.received > old.sentUpTo
 
         left =
             if isAhead then
-                -- We have gone back in time and used these numbers before.
-                numberFrom (came.received + 1) old.outbox
+                -- We have gone back in time and used these numbers before. What was in
+                -- the copy has arrived, and what is newer has not.
+                numberFrom (came.received + 1) (partsAfter old.wokeAt old.outbox)
 
             else
                 partsAfter came.received old.outbox
@@ -1930,7 +2037,13 @@ letterCame way came old step =
 
                     else
                         old.sentUpTo
-                , sentTo = max old.sentTo came.received
+                , sentTo =
+                    if isAhead then
+                        came.received
+
+                    else
+                        max old.sentTo came.received
+                , wokeAt = -1
             }
 
         isMissing =
@@ -1978,7 +2091,8 @@ letterCame way came old step =
                                 |> announceIf (card.name /= peer.says)
 
                         Changed met ->
-                            put { met | heardAbout = card.about } step
+                            -- The rest of the card comes again, in a session with the new keys.
+                            put met step
 
                         Refused met ->
                             announce (put met step)
@@ -2038,7 +2152,7 @@ acceptPart part peer =
         ( before, after ) =
             List.partition (\one -> one.number < part.number) peer.early
     in
-    if part.number <= peer.received || part.number > peer.received + 2 * window then
+    if part.number <= peer.received || part.number > peer.received + 2 * window || isFull peer then
         peer
 
     else if part.number == peer.received + 1 then
@@ -2049,6 +2163,14 @@ acceptPart part peer =
 
     else
         { peer | early = before ++ part :: after }
+
+
+{-| Whether as many messages wait for the apps as may. The peer keeps the next ones,
+and sends them again later.
+-}
+isFull : Peer -> Bool
+isFull peer =
+    not (List.isEmpty (List.drop 200 peer.inbox))
 
 
 {-| Go on with the parts that came early, now that a gap is filled. -}
@@ -2432,6 +2554,8 @@ peerCodec =
         |> Codec.field "nextTry" .nextTry Codec.int
         |> Codec.field "calls" .calls (Codec.list callCodec)
         |> Codec.field "sessions" .sessions (Codec.list sessionCodec)
+        |> Codec.fieldOr "calledAt" .calledAt Codec.int 0
+        |> Codec.fieldOr "wokeAt" .wokeAt Codec.int -1
         |> Codec.done
 
 
