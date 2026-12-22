@@ -58,7 +58,7 @@ function draw(view: View, path: number[]): ReactNode {
   if (tag === "input" || tag === "textarea") return <Field key={key} tag={tag} attrs={attrs} path={path} listens={"input" in on} />;
   const Tag = tag as "div";
   return (
-    <Tag key={key} {...attributes(attrs)} onClick={"click" in on ? () => link.happen(path, "click", "") : undefined}>
+    <Tag key={key} {...attributes(attrs)} onClick={"click" in on ? (e) => link.click(path, e.detail > 1) : undefined}>
       {view.children.map((c, i) => draw(c, [...path, i]))}
     </Tag>
   );

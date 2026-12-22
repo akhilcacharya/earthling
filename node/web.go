@@ -15,6 +15,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -34,6 +35,13 @@ const (
 	cookieName  = "earthling"
 	maxBody     = 1 << 20
 	answerLimit = 30 * time.Second
+
+	// For web requests to apps, which anyone may send and which all go in the log.
+	maxAppBody        = 64 << 10
+	maxAddress        = 4 << 10 // working through one takes the kernel a while
+	maxHeaders        = 32 << 10
+	requestsPerSource = 30 // each second
+	requestsInAll     = 60
 )
 
 // web serves the page to the owner, sockets for its screens, and web requests
@@ -49,6 +57,7 @@ type web struct {
 	sockets  map[int64]*socket
 	token    string // the link that has not been used yet
 	sessions map[string]bool
+	limit    limiter
 }
 
 type socket struct {
@@ -71,7 +80,7 @@ func newWeb(n *Node, address string) (*web, error) {
 	}
 	// Ids from before a restart must never be mistaken for new ones.
 	w := &web{n: n, listener: listener, nextID: time.Now().UnixMicro(), waiting: map[int64]chan webResponse{},
-		sockets: map[int64]*socket{}, sessions: readSessions(n.dir)}
+		sockets: map[int64]*socket{}, sessions: readSessions(n.dir), limit: limiter{perSource: requestsPerSource, inAll: requestsInAll}}
 	page, err := fs.Sub(pageFiles, "page")
 	if err != nil {
 		return nil, err
@@ -85,7 +94,7 @@ func newWeb(n *Node, address string) (*web, error) {
 		rw.Header().Set("Content-Security-Policy", "default-src 'self'; font-src 'self' data:; img-src 'none'; frame-ancestors 'none'")
 		files.ServeHTTP(rw, r)
 	}))
-	w.server = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	w.server = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, MaxHeaderBytes: maxHeaders}
 	go w.server.Serve(listener)
 	fmt.Fprintf(n.opt.Out, "Open this link to sign in. It works once: %s\n", w.link())
 	return w, nil
@@ -182,7 +191,21 @@ func headersOf(h http.Header) []header {
 
 // app passes a request to the machine and waits for the answer.
 func (w *web) app(rw http.ResponseWriter, r *http.Request) {
-	data, err := io.ReadAll(http.MaxBytesReader(rw, r.Body, maxBody))
+	// Anyone may ask, and every request is written to the log.
+	from, _ := netip.ParseAddrPort(r.RemoteAddr)
+	w.mu.Lock()
+	allowed := w.limit.allow(from.Addr().Unmap(), time.Now())
+	w.mu.Unlock()
+	if !allowed {
+		rw.Header().Set("Retry-After", "1")
+		http.Error(rw, "Too many requests. Try again in a moment.", http.StatusTooManyRequests)
+		return
+	}
+	if len(r.URL.RequestURI()) > maxAddress {
+		http.Error(rw, "This address is too long.", http.StatusRequestURITooLong)
+		return
+	}
+	data, err := io.ReadAll(http.MaxBytesReader(rw, r.Body, maxAppBody))
 	if err != nil {
 		http.Error(rw, "This request is too large.", http.StatusRequestEntityTooLarge)
 		return
@@ -210,7 +233,7 @@ func (w *web) app(rw http.ResponseWriter, r *http.Request) {
 		}
 		// App pages share an address with the owner's page, so keep them from
 		// acting as the owner.
-		rw.Header().Set("Content-Security-Policy", "sandbox")
+		rw.Header().Set("Content-Security-Policy", "sandbox allow-forms")
 		rw.Header().Set("X-Content-Type-Options", "nosniff")
 		if resp.status < 200 || resp.status > 599 {
 			resp.status = 500

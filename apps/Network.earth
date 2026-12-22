@@ -50,6 +50,11 @@ type alias Model =
     lost its memory comes with a new one, and the numbers start again.
   - `told` is how far this peer is known to have heard about us, counted in `about`,
     and `knows` how many of our key changes it holds.
+  - `received` is the last part that came with none missing before it. `early` holds
+    parts beyond a gap, `partial` the start of a message, newest part first, and
+    `inbox` whole messages that no app has been told yet.
+  - `wentBack` is the last gap that we have filled at the peer's request.
+  - `dropped` counts messages that found the outbox full.
   - `sentTo` is the last part that is on its way. Beyond it nothing was sent yet.
 
 -}
@@ -74,8 +79,11 @@ type alias Peer =
     , sentTo : Int
     , wentBack : Int
     , outbox : List Part
+    , dropped : Int
     , received : Int
     , partial : List (Box Bytes)
+    , early : List Part
+    , inbox : List (Box Bytes)
     , asking : Bool
     , tries : Int
     , nextTry : Int
@@ -775,8 +783,11 @@ newPeer history sealKey address step =
       , sentTo = 0
       , wentBack = -1
       , outbox = []
+      , dropped = 0
       , received = 0
       , partial = []
+      , early = []
+      , inbox = []
       , asking = False
       , tries = 0
       , nextTry = 0
@@ -803,6 +814,14 @@ read the whole of one within its budget, whatever characters it holds.
 mostParts : Int
 mostParts =
     70
+
+
+{-| The most parts that wait for one peer. Every one costs a little in each event, so
+without a limit a peer that never comes back would in the end stop all the others.
+-}
+mostWaiting : Int
+mostWaiting =
+    5000
 
 
 outgoing : String -> Value -> Step -> Step
@@ -870,10 +889,14 @@ post channel kind value ids step =
             List.map cut (List.range 0 (count - 1))
 
         add peer =
-            { peer
-                | sentUpTo = peer.sentUpTo + count
-                , outbox = peer.outbox ++ List.map (\piece -> { number = peer.sentUpTo + 1 + piece.place, kind = piece.kind, bytes = piece.bytes }) pieces
-            }
+            if peer.sentUpTo + count - acked peer > mostWaiting then
+                { peer | dropped = peer.dropped + 1 }
+
+            else
+                { peer
+                    | sentUpTo = peer.sentUpTo + count
+                    , outbox = peer.outbox ++ List.map (\piece -> { number = peer.sentUpTo + 1 + piece.place, kind = piece.kind, bytes = piece.bytes }) pieces
+                }
 
         model =
             step.model
@@ -1019,6 +1042,7 @@ believe model card peer =
                 { peer
                     | received = 0
                     , partial = []
+                    , early = []
                     , outbox = numberFrom 1 peer.outbox
                     , sentUpTo = List.length peer.outbox
                     , sentTo = 0
@@ -1176,24 +1200,27 @@ countUse session peer =
     { peer | sessions = List.map count peer.sessions }
 
 
+{-| Parts are in order, so this looks only at those it leaves out. -}
+partsAfter : Int -> List Part -> List Part
+partsAfter number parts =
+    case parts of
+        part :: rest ->
+            if part.number <= number then
+                partsAfter number rest
+
+            else
+                parts
+
+        [] ->
+            []
+
+
 {-| The parts that may go out now. -}
 ready : Peer -> List Part
 ready peer =
     let
         upTo =
             acked peer + window
-
-        skip parts =
-            case parts of
-                part :: rest ->
-                    if part.number <= peer.sentTo then
-                        skip rest
-
-                    else
-                        parts
-
-                [] ->
-                    []
 
         pick parts =
             case parts of
@@ -1207,7 +1234,7 @@ ready peer =
                 [] ->
                     []
     in
-    pick (skip peer.outbox)
+    pick (partsAfter peer.sentTo peer.outbox)
 
 
 {-| Send one packet with as many parts as fit, how far we have received, and news
@@ -1453,19 +1480,26 @@ schedule step =
                 )
                 model.peers
 
-        moments =
-            if keepAt == 0 then
-                tries
+        rest =
+            if List.any (\peer -> not (List.isEmpty peer.inbox)) model.peers then
+                step.now :: tries
 
             else
-                keepAt :: tries
+                tries
+
+        moments =
+            if keepAt == 0 then
+                rest
+
+            else
+                keepAt :: rest
     in
     case List.minimum moments of
         Nothing ->
             { step | model = { model | keepAt = keepAt } }
 
         Just first ->
-            if model.timerAt == 0 || first < model.timerAt then
+            if model.timerAt < step.now || first < model.timerAt then
                 emit (SetTimer "next" first) { step | model = { model | keepAt = keepAt, timerAt = first } }
 
             else
@@ -1481,7 +1515,15 @@ due step =
         tried =
             List.filter isDue step.model.peers
                 |> List.take mostAtOnce
-                |> List.foldl (\peer so -> withPeer peer.id attempt so) step
+                |> List.foldl (\peer so -> withPeer peer.id attempt so) handed
+
+        handed =
+            case List.filter (\peer -> not (List.isEmpty peer.inbox)) step.model.peers of
+                peer :: _ ->
+                    handOn peer step
+
+                [] ->
+                    step
 
         model =
             tried.model
@@ -1877,7 +1919,7 @@ letterCame way came old step =
                 numberFrom (came.received + 1) old.outbox
 
             else
-                List.filter (\part -> part.number > came.received) old.outbox
+                partsAfter came.received old.outbox
 
         cleared =
             { old
@@ -1892,29 +1934,36 @@ letterCame way came old step =
             }
 
         isMissing =
-            modBy 4 (came.flags // 2) == 1 && cleared.wentBack /= acked cleared
+            modBy 2 (came.flags // 2) == 1 && cleared.wentBack /= acked cleared
 
-        back =
+        noted =
             if isMissing then
-                { cleared | sentTo = acked cleared, wentBack = acked cleared }
+                { cleared | wentBack = acked cleared }
 
             else
                 cleared
 
         -- They have gone back in time, or given up on something.
         based =
-            if came.base > back.received then
-                { back | received = came.base, partial = [] }
+            if came.base > noted.received then
+                { noted | received = came.base, partial = [], early = List.filter (\part -> part.number > came.base) noted.early }
 
             else
-                back
+                noted
+
+        fill so =
+            if isMissing then
+                withPeer old.id (fillGap way) so
+
+            else
+                so
 
         peer =
             hearsOf model came.heard based
     in
     case came.news of
         VList [] ->
-            takeParts way came (answerBy step.now model peer) step
+            takeParts way came (answerBy step.now model peer) step |> fill
 
         _ ->
             case readCard (Just peer.history) came.news of
@@ -1925,6 +1974,7 @@ letterCame way came old step =
                     case meet card peer of
                         Known met ->
                             takeParts way came (answerBy step.now model (believe model card met)) step
+                                |> fill
                                 |> announceIf (card.name /= peer.says)
 
                         Changed met ->
@@ -1934,102 +1984,158 @@ letterCame way came old step =
                             announce (put met step)
 
 
-{-| Take in the parts of a letter, hand on the messages they complete, and answer
-if the peer waits for one.
+{-| Send the first part again that the peer has not received, with those after it that
+fit in the same packet. The peer has some later ones already.
+-}
+fillGap : Way -> Peer -> Step -> Step
+fillGap way peer step =
+    letter [ way ] 0 { peer | sentTo = acked peer } step
+        |> changePeer peer.id (\now -> { now | sentTo = max peer.sentTo now.sentTo })
+
+
+{-| Take in the parts of a letter, and answer if the peer waits for one. Packets
+overtake each other, so a part is missed only once three later ones have come.
 -}
 takeParts : Way -> Letter -> Peer -> Step -> Step
 takeParts way came peer step =
     let
-        ( next, tells ) =
-            deliver step.model came.parts peer []
+        parts =
+            List.filterMap readPart came.parts
 
-        numbers =
-            List.filterMap partNumber came.parts
-
-        isMissing =
-            List.any (\number -> number > next.received) numbers
+        next =
+            List.foldl acceptPart peer parts
 
         needsAnswer =
-            not (List.isEmpty numbers) || modBy 2 came.flags == 1 || came.news /= VList []
+            not (List.isEmpty parts) || modBy 2 came.flags == 1 || came.news /= VList []
 
         flags =
-            if isMissing then
+            if List.length next.early >= 3 then
                 2
 
             else
                 0
-
-        told =
-            { step | effects = tells ++ step.effects }
     in
     if needsAnswer then
-        letter [ way ] flags next told
+        letter [ way ] flags next step |> withPeer peer.id handOn
 
     else
-        put next told
+        put next step |> withPeer peer.id handOn
 
 
-partNumber : Value -> Maybe Int
-partNumber value =
+readPart : Value -> Maybe Part
+readPart value =
     case value of
-        VList [ VInt number, _, _ ] ->
-            Just number
+        VList [ VInt number, VInt kind, VBytes bytes ] ->
+            Just { number = number, kind = kind, bytes = Box.put bytes }
 
         _ ->
             Nothing
 
 
-{-| Take the parts that come next in order. The rest are repeats, or came too soon
-and will be sent again. No more than three messages are handed on at once, so that
-the apps can still answer in the same event.
--}
-deliver : Model -> List Value -> Peer -> List Effect -> ( Peer, List Effect )
-deliver model parts peer tells =
-    case parts of
-        [] ->
-            ( peer, tells )
+acceptPart : Part -> Peer -> Peer
+acceptPart part peer =
+    let
+        ( before, after ) =
+            List.partition (\one -> one.number < part.number) peer.early
+    in
+    if part.number <= peer.received || part.number > peer.received + 2 * window then
+        peer
 
-        (VList [ VInt number, VInt kind, VBytes bytes ]) :: rest ->
-            let
-                isFirst =
-                    modBy 2 kind == 1
+    else if part.number == peer.received + 1 then
+        takeEarly (appendPart part peer)
 
-                isLast =
-                    kind >= 2
+    else if List.any (\one -> one.number == part.number) after then
+        peer
 
-                next =
-                    { peer | received = number }
-            in
-            if number /= peer.received + 1 then
-                deliver model rest peer tells
+    else
+        { peer | early = before ++ part :: after }
 
-            else if isLast && List.length tells >= 3 then
-                ( peer, tells )
 
-            else if isFirst && isLast then
-                deliver model rest { next | partial = [] } (message model peer bytes ++ tells)
+{-| Go on with the parts that came early, now that a gap is filled. -}
+takeEarly : Peer -> Peer
+takeEarly peer =
+    case peer.early of
+        part :: rest ->
+            if part.number <= peer.received then
+                takeEarly { peer | early = rest }
 
-            else if isFirst then
-                deliver model rest { next | partial = [ Box.put bytes ] } tells
-
-            else if List.isEmpty peer.partial || List.length peer.partial >= mostParts then
-                -- The start of this message is lost for good.
-                deliver model rest { next | partial = [] } tells
-
-            else if isLast then
-                deliver model rest { next | partial = [] } (message model peer (Bytes.concat (List.reverse (bytes :: List.map Box.get peer.partial))) ++ tells)
+            else if part.number == peer.received + 1 then
+                takeEarly (appendPart part { peer | early = rest })
 
             else
-                deliver model rest { next | partial = Box.put bytes :: peer.partial } tells
+                peer
 
-        _ :: rest ->
-            deliver model rest peer tells
+        [] ->
+            peer
+
+
+{-| Add the next part to the message it belongs to. -}
+appendPart : Part -> Peer -> Peer
+appendPart part peer =
+    let
+        next =
+            { peer | received = part.number }
+
+        isFirst =
+            modBy 2 part.kind == 1
+
+        isLast =
+            part.kind >= 2
+    in
+    if isFirst && isLast then
+        { next | partial = [], inbox = peer.inbox ++ [ part.bytes ] }
+
+    else if isFirst then
+        { next | partial = [ part.bytes ] }
+
+    else if List.isEmpty peer.partial || List.length peer.partial >= mostParts then
+        -- The start of this message is lost for good.
+        { next | partial = [] }
+
+    else if isLast then
+        { next | partial = [], inbox = peer.inbox ++ [ Box.put (Bytes.concat (List.reverse (List.map Box.get (part.bytes :: peer.partial)))) ] }
+
+    else
+        { next | partial = part.bytes :: peer.partial }
+
+
+{-| Tell the apps the messages that are whole. No more than three at once, so that
+they can still answer in the same event, and no more than one that is large, as
+reading it takes most of our budget. The timer brings the rest.
+-}
+handOn : Peer -> Step -> Step
+handOn peer step =
+    let
+        take left room count =
+            case left of
+                box :: rest ->
+                    let
+                        bytes =
+                            Box.get box
+                    in
+                    if count == 0 || (count < 3 && Bytes.length bytes <= room) then
+                        bytes :: take rest (room - Bytes.length bytes) (count + 1)
+
+                    else
+                        []
+
+                [] ->
+                    []
+
+        now =
+            take peer.inbox 10000 0
+    in
+    if List.isEmpty now then
+        step
+
+    else
+        put { peer | inbox = List.drop (List.length now) peer.inbox } { step | effects = List.concatMap (message step.model peer) (List.reverse now) ++ step.effects }
 
 
 {-| A whole message, for the app it names. It cannot pass for one of ours. -}
 message : Model -> Peer -> Bytes -> List Effect
 message model peer bytes =
-    case Value.fromBytes bytes of
+    case Value.fromBytesWithin 4300000 bytes of
         Just (VList [ VText channel, VInt kind, value ]) ->
             if channel == "network" then
                 []
@@ -2233,11 +2339,18 @@ viewPeer model peer =
 
             else
                 String.fromInt count ++ " waiting"
+
+        full =
+            if peer.dropped == 0 then
+                ""
+
+            else
+                " · " ++ String.fromInt peer.dropped ++ " not kept, as too many were waiting"
     in
     Html.li []
         [ Html.strong [] [ Html.text (titleOf model peer) ]
         , Html.span [ Html.class "said" ] [ Html.text state ]
-        , Html.small [] [ Html.text (spoken peer.id ++ " · " ++ String.fromInt peer.sentUpTo ++ " sent · " ++ String.fromInt peer.received ++ " received") ]
+        , Html.small [] [ Html.text (spoken peer.id ++ " · " ++ String.fromInt peer.sentUpTo ++ " sent · " ++ String.fromInt peer.received ++ " received" ++ full) ]
         , Html.section [ Html.class "sign" ]
             [ Html.input [ Html.placeholder "What you call it", Html.value peer.called, Html.onInput (PeerRenamed peer.id) ] []
             , if model.relay == peer.id then
@@ -2309,8 +2422,11 @@ peerCodec =
         |> Codec.field "sentTo" .sentTo Codec.int
         |> Codec.field "wentBack" .wentBack Codec.int
         |> Codec.field "outbox" .outbox (Codec.list partCodec)
+        |> Codec.field "dropped" .dropped Codec.int
         |> Codec.field "received" .received Codec.int
         |> Codec.field "partial" .partial (Codec.list boxedBytes)
+        |> Codec.field "early" .early (Codec.list partCodec)
+        |> Codec.field "inbox" .inbox (Codec.list boxedBytes)
         |> Codec.field "asking" .asking Codec.bool
         |> Codec.field "tries" .tries Codec.int
         |> Codec.field "nextTry" .nextTry Codec.int

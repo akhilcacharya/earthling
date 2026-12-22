@@ -2,8 +2,6 @@ package apps
 
 import (
 	"container/heap"
-	"crypto/sha256"
-	"encoding/binary"
 	"fmt"
 	"math/rand"
 	"slices"
@@ -16,37 +14,6 @@ import (
 // This file is a small world for the network app: nodes, routers and a wire that
 // loses, repeats and reorders packets, all on a clock of its own. The same seed
 // always gives the same run.
-
-// The order of variants in std/App.earth and std/Value.earth.
-const (
-	inStarted, inTimer, inTold, inPacket, inWoke           = 0, 1, 4, 5, 7
-	outSetTimer, outCancelTimer, outTell, outPrint, outPkt = 0, 1, 4, 5, 6
-	vInt, vBytes, vText, vList, vRecord, vVariant          = 0, 1, 2, 3, 4, 5
-)
-
-func list(items ...core.Value) core.Value {
-	out := core.Tag(0)
-	for _, item := range slices.Backward(items) {
-		out = core.Tag(1, item, out)
-	}
-	return out
-}
-
-func items(v core.Value) (out []core.Value) {
-	for t := v.(*core.Tagged); t.Tag == 1; t = t.Fields[1].(*core.Tagged) {
-		out = append(out, t.Fields[0])
-	}
-	return out
-}
-
-func textValue(s string) core.Value { return core.Tag(vText, core.Bytes(s)) }
-
-func variant(name string, fields ...core.Value) core.Value {
-	return core.Tag(vVariant, core.Bytes(name), list(fields...))
-}
-
-func fields(v core.Value) []core.Value { return v.(*core.Tagged).Fields }
-func text(v core.Value) string         { return string(v.(core.Bytes)) }
 
 type event struct {
 	at, seq int64
@@ -85,12 +52,11 @@ type world struct {
 
 	packets, largest int
 	seen             [][]byte
-	mostCost         int64
 }
 
 func newWorld(t *testing.T, seed int64) *world {
 	return &world{
-		t: t, p: load(t, "testdata/Harness.earth"), r: rand.New(rand.NewSource(seed)),
+		t: t, p: loadApp(t, "Network"), r: rand.New(rand.NewSource(seed)),
 		now: 1_800_000_000_000, delay: 40, routes: map[string]*node{}, nats: map[string]*nat{},
 	}
 }
@@ -98,6 +64,14 @@ func newWorld(t *testing.T, seed int64) *world {
 func (w *world) after(ms int64, do func()) {
 	w.seq++
 	heap.Push(&w.queue, event{w.now + ms, w.seq, do})
+}
+
+// mostCost is the most that one event has cost any node.
+func (w *world) mostCost() (most int64) {
+	for _, n := range w.nodes {
+		most = max(most, n.instance.mostCost)
+	}
+	return most
 }
 
 // run lets some seconds pass.
@@ -147,26 +121,22 @@ func (w *world) router(ip string, strict bool) *nat {
 type heard struct{ from, name, words string }
 
 type node struct {
+	*instance
 	w      *world
-	name   string
 	addr   string
 	nat    *nat
 	up     bool
-	app    core.Value
 	timers map[string]int64
-	count  int64
 	heard  []heard
 	roster []string // names of peers, once asked for
 	ids    map[string]string
 	me     string
+	others int // messages that are not text
 }
 
 func (w *world) node(name, addr string, behind *nat) *node {
-	v, err := w.p.ev.Open(w.p.p.Definitions["start"].Hash)
-	if err != nil {
-		w.t.Fatal(err)
-	}
-	n := &node{w: w, name: name, addr: addr, nat: behind, up: true, app: v, timers: map[string]int64{}}
+	n := &node{w: w, addr: addr, nat: behind, up: true, timers: map[string]int64{}}
+	n.instance = newInstance(w.p, name, func() int64 { return w.now }, n.act)
 	w.nodes = append(w.nodes, n)
 	if behind == nil {
 		w.routes[addr] = n
@@ -176,46 +146,13 @@ func (w *world) node(name, addr string, behind *nat) *node {
 	return n
 }
 
-func (n *node) context() core.Value {
-	n.count++
-	h := sha256.Sum256(binary.BigEndian.AppendUint64([]byte(n.name), uint64(n.count)))
-	return core.Tag(0, core.Bytes(h[:]), core.Int(n.w.now))
-}
-
-// The functions of a running app, in order of name.
-func (n *node) part(i int) core.Value { return fields(fields(n.app)[0])[i] }
-
-func (n *node) apply(f core.Value, args ...core.Value) core.Value {
-	n.w.t.Helper()
-	v, cost, err := n.w.p.ev.Apply(f, args, 5_000_000)
-	if err != nil {
-		n.w.t.Fatalf("%s: %v after %d", n.name, err, cost)
-	}
-	n.w.mostCost = max(n.w.mostCost, cost)
-	return v
-}
-
-func (n *node) step(v core.Value) {
-	n.w.t.Helper()
-	f := fields(v)
-	n.app = f[0]
-	for _, e := range items(f[1]) {
-		n.effect(e.(*core.Tagged))
-	}
-}
-
-func (n *node) give(incoming core.Value) {
-	n.w.t.Helper()
-	n.step(n.apply(n.part(1), n.context(), incoming))
-}
-
 // tell gives the network app something from the app called chat.
 func (n *node) tell(v core.Value) {
 	n.w.t.Helper()
 	n.give(core.Tag(inTold, core.Bytes("chat"), v))
 }
 
-func (n *node) effect(e *core.Tagged) {
+func (n *node) act(e *core.Tagged) {
 	switch e.Tag {
 	case outSetTimer:
 		label, at := text(e.Fields[0]), e.Fields[1].(core.Number).Int.Int64()
@@ -251,6 +188,10 @@ func (n *node) told(app string, v *core.Tagged) {
 	case v.Tag == vVariant && text(v.Fields[0]) == "Peers.From":
 		in := items(v.Fields[1])
 		who := items(fields(in[0])[0])
+		if in[1].(*core.Tagged).Tag != vText {
+			n.others++
+			return
+		}
 		n.heard = append(n.heard, heard{text(fields(who[0])[0]), text(fields(who[1])[0]), text(fields(in[1])[0])})
 	case v.Tag == vVariant && text(v.Fields[0]) == "Peers.Everyone":
 		in := items(v.Fields[1])
@@ -331,160 +272,6 @@ func (n *node) start() {
 	for label, at := range n.timers {
 		n.arm(label, at)
 	}
-}
-
-func (n *node) save() core.Value {
-	n.w.t.Helper()
-	v, _, err := n.w.p.ev.Apply(n.part(2), []core.Value{core.Tag(0)}, 25_000_000)
-	if err != nil {
-		n.w.t.Fatal(err)
-	}
-	return v
-}
-
-func (n *node) restore(saved core.Value) {
-	n.w.t.Helper()
-	f, err := n.w.p.ev.Open(n.w.p.p.Definitions["reload"].Hash)
-	if err != nil {
-		n.w.t.Fatal(err)
-	}
-	v, _, err := n.w.p.ev.Apply(f, []core.Value{saved}, 25_000_000)
-	if err != nil {
-		n.w.t.Fatal(err)
-	}
-	if r := v.(*core.Tagged); r.Tag == 0 {
-		n.app = r.Fields[0]
-	} else {
-		n.w.t.Fatalf("%s cannot read what it saved: %s", n.name, core.Show(r))
-	}
-}
-
-// element is part of a screen.
-type element struct {
-	tag, text    string
-	attrs        map[string]string
-	click, input int64
-	children     []*element
-}
-
-func (n *node) screen() *element {
-	n.w.t.Helper()
-	v, cost, err := n.w.p.ev.Apply(n.part(3), []core.Value{core.Tag(0)}, 2_000_000)
-	if err != nil {
-		n.w.t.Fatalf("the screen of %s: %v after %d", n.name, err, cost)
-	}
-	return readElement(v.(*core.Tagged))
-}
-
-func readElement(v *core.Tagged) *element {
-	if v.Tag == vText {
-		return &element{text: text(v.Fields[0])}
-	}
-	e := &element{attrs: map[string]string{}, click: -1, input: -1}
-	for _, f := range items(v.Fields[0]) {
-		value := fields(f)[1].(*core.Tagged)
-		switch text(fields(f)[0]) {
-		case "tag":
-			e.tag = text(value.Fields[0])
-		case "attrs":
-			for _, a := range items(value.Fields[0]) {
-				e.attrs[text(fields(a)[0])] = text(fields(fields(a)[1])[0])
-			}
-		case "on":
-			for _, a := range items(value.Fields[0]) {
-				number := fields(fields(a)[1])[0].(core.Number).Int.Int64()
-				if text(fields(a)[0]) == "click" {
-					e.click = number
-				} else {
-					e.input = number
-				}
-			}
-		case "children":
-			for _, c := range items(value.Fields[0]) {
-				e.children = append(e.children, readElement(c.(*core.Tagged)))
-			}
-		}
-	}
-	return e
-}
-
-func (e *element) words() string {
-	out := e.text
-	for _, c := range e.children {
-		out += " " + c.words()
-	}
-	return strings.Join(strings.Fields(out), " ")
-}
-
-func (e *element) find(match func(*element) bool) *element {
-	if match(e) {
-		return e
-	}
-	for _, c := range e.children {
-		if found := c.find(match); found != nil {
-			return found
-		}
-	}
-	return nil
-}
-
-func (n *node) press(number int64, words string) {
-	n.w.t.Helper()
-	n.step(n.apply(n.part(0), n.context(), core.Int(number), core.Bytes(words)))
-}
-
-// row is the part of the screen about one peer.
-func (n *node) row(peer string) *element {
-	n.w.t.Helper()
-	e := n.screen().find(func(e *element) bool {
-		return e.tag == "li" && len(e.children) > 0 && e.children[0].words() == peer
-	})
-	if e == nil {
-		n.w.t.Fatalf("%s shows no peer %q: %s", n.name, peer, n.screen().words())
-	}
-	return e
-}
-
-func (n *node) clickIn(e *element, label string) {
-	n.w.t.Helper()
-	b := e.find(func(e *element) bool { return e.click >= 0 && e.words() == label })
-	if b == nil {
-		n.w.t.Fatalf("%s shows no button %q: %s", n.name, label, e.words())
-	}
-	n.press(b.click, "")
-}
-
-func (n *node) click(label string) {
-	n.w.t.Helper()
-	n.clickIn(n.screen(), label)
-}
-
-func (n *node) typeIn(e *element, place, words string) {
-	n.w.t.Helper()
-	b := e.find(func(e *element) bool { return e.input >= 0 && e.attrs["placeholder"] == place })
-	if b == nil {
-		n.w.t.Fatalf("%s shows no field %q", n.name, place)
-	}
-	n.press(b.input, words)
-}
-
-func (n *node) typ(place, words string) {
-	n.w.t.Helper()
-	n.typeIn(n.screen(), place, words)
-}
-
-// code is the long text on the screen that starts with a word.
-func (n *node) code(start string) string {
-	n.w.t.Helper()
-	e := n.screen().find(func(e *element) bool { return e.tag == "code" && strings.HasPrefix(e.words(), start) })
-	if e == nil {
-		n.w.t.Fatalf("%s shows no %s: %s", n.name, start, n.screen().words())
-	}
-	return e.words()
-}
-
-func (n *node) banner() string {
-	return n.screen().find(func(e *element) bool { return e.attrs["class"] == "banner" }).words()
 }
 
 // settings gives a node a name and, unless it is hidden, its address.

@@ -131,12 +131,36 @@ repeat n text =
 
 left : Int -> String -> String
 left n text =
-    fromList (List.take n (toList text))
+    Core.cast (Core.slice (toBytes text) 0 (after n text))
 
 
 dropLeft : Int -> String -> String
 dropLeft n text =
-    fromList (List.drop n (toList text))
+    let
+        bytes =
+            toBytes text
+    in
+    Core.cast (Core.slice bytes (after n text) (Core.length bytes))
+
+
+{-| Where the first n characters end. Only those are looked at, as a text may be long. -}
+after : Int -> String -> Int
+after n text =
+    let
+        bytes =
+            toBytes text
+
+        size =
+            Core.length bytes
+
+        go i count =
+            if count <= 0 || i >= size then
+                i
+
+            else
+                go (i + width (Core.read bytes i)) (count - 1)
+    in
+    go 0 n
 
 
 padLeft : Int -> Char -> String -> String

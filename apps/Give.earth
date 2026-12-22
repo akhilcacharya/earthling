@@ -1,0 +1,1072 @@
+module Give exposing (app)
+
+{-| Hand an app to someone you know. Its source travels, and their node builds it.
+
+This app only carries gifts. It may read the source of the other apps and put a new one
+forward, but the kernel asks the owner and does the installing, so nothing here can
+decide that for anyone.
+-}
+
+
+{-| Something given away. The source is kept until there is an answer. -}
+type alias Gift =
+    { id : Bytes
+    , to : Bytes
+    , name : Name
+    , source : Box String
+    , asks : List Grant
+    , note : String
+    , at : Time
+    , progress : Progress
+    }
+
+
+type Progress
+    = OnItsWay
+    | Arrived
+    | Answered Decision
+
+
+{-| Something that a peer wants to give us. -}
+type alias Offer =
+    { id : Bytes
+    , from : Bytes
+    , name : Name
+    , source : Box String
+    , asks : List Grant
+    , note : String
+    , at : Time
+    , stage : Stage
+    }
+
+
+type Stage
+    = New
+    | PutForward
+    | Settled Decision
+
+
+{-| A gift that still needs the source of its app, which the kernel has been asked for. -}
+type alias Wanted =
+    { id : Bytes, to : Bytes, name : Name, note : String }
+
+
+{-| `chosen` and `to` are what was picked on the screen, if anything. -}
+type alias Model =
+    { people : List Peers.Peer
+    , apps : List AppInfo
+    , gifts : List Gift
+    , offers : List Offer
+    , chosen : Name
+    , to : Bytes
+    , noteTyped : String
+    , wanted : Maybe Wanted
+    , problem : String
+    }
+
+
+{-| What travels between two nodes. `Got` says that an offer has arrived, and `Hello`
+that whoever sends it has only just met us or started again.
+-}
+type Part
+    = OfferPart Bytes (Result String Offer)
+    | GotPart Bytes
+    | AnswerPart Bytes Decision
+    | HelloPart
+
+
+type Msg
+    = Begin
+    | News Peers.News
+    | AppsCame (List AppInfo)
+    | SourceCame Name (Maybe String)
+    | DecidedCame Bytes Decision
+    | AppChosen Name
+    | PersonChosen Bytes
+    | NoteTyped String
+    | GiveClicked
+    | SendAgainClicked Bytes
+    | ForgetClicked Bytes
+    | LookClicked Bytes
+    | NoThanksClicked Bytes
+
+
+app : App Model Msg
+app =
+    { init =
+        { people = []
+        , apps = []
+        , gifts = []
+        , offers = []
+        , chosen = ""
+        , to = Bytes.empty
+        , noteTyped = ""
+        , wanted = Nothing
+        , problem = ""
+        }
+    , incoming = incoming
+    , update = update
+    , view = view
+    , codec = codec
+    }
+
+
+incoming : Incoming -> Maybe Msg
+incoming event =
+    case event of
+        Started ->
+            Just Begin
+
+        Told "network" value ->
+            Maybe.map News (Peers.read value)
+
+        Apps infos ->
+            Just (AppsCame infos)
+
+        SourceOf name source ->
+            Just (SourceCame name source)
+
+        Decided id decision ->
+            Just (DecidedCame id decision)
+
+        _ ->
+            Nothing
+
+
+update : Context -> Msg -> Model -> ( Model, List Effect )
+update context msg before =
+    let
+        model =
+            { before | problem = "" }
+    in
+    case msg of
+        Begin ->
+            ( model, [ ListApps, Peers.ask ] )
+
+        News (Peers.Everyone _ people) ->
+            ( { before | people = people }, greet before.people people )
+
+        News (Peers.From peer (VList values)) ->
+            receive context.time peer (List.filterMap (readPart context.time peer.id) (List.take mostParts values)) before
+
+        News (Peers.From _ _) ->
+            ( before, [] )
+
+        AppsCame infos ->
+            ( { before | apps = infos }, [] )
+
+        AppChosen name ->
+            ( { model | chosen = name }, [] )
+
+        PersonChosen id ->
+            ( { model | to = id }, [] )
+
+        NoteTyped words ->
+            ( { model | noteTyped = String.left longestNote words }, [] )
+
+        GiveClicked ->
+            wantSource (Bytes.left 16 context.random) model
+
+        SourceCame name source ->
+            give context.time name source model
+
+        SendAgainClicked id ->
+            sendAgain id model
+
+        ForgetClicked id ->
+            ( { model | gifts = List.filter (\gift -> gift.id /= id) model.gifts }, [] )
+
+        LookClicked id ->
+            ( { model | offers = changeOffer id (\offer -> { offer | stage = PutForward }) model.offers }
+            , List.map (putForward model) (List.filter (\offer -> offer.id == id && isOpenOffer offer) model.offers)
+            )
+
+        NoThanksClicked id ->
+            decide id TurnedDown model
+
+        DecidedCame id Busy ->
+            ( { model
+                | offers = changeOffer id (\offer -> { offer | stage = New }) model.offers
+                , problem = "There are three new apps to decide about already. Do that first."
+              }
+            , []
+            )
+
+        DecidedCame id decision ->
+            decide id decision before
+
+
+
+-- LIMITS
+
+
+{-| The most characters in a note. -}
+longestNote : Int
+longestNote =
+    200
+
+
+{-| The most gifts that wait for an answer, as each holds the source of an app. -}
+mostOpenGifts : Int
+mostOpenGifts =
+    10
+
+
+{-| The most offers from one peer that wait for a decision, and from all of them. -}
+mostOpenOffers : Int
+mostOpenOffers =
+    5
+
+
+mostOpenOffersInAll : Int
+mostOpenOffersInAll =
+    30
+
+
+mostParts : Int
+mostParts =
+    20
+
+
+{-| Keep everything that is open, and of the rest the newest, up to 50 in all. -}
+trim : (a -> Bool) -> List a -> List a
+trim isOpen items =
+    let
+        go room left =
+            case left of
+                [] ->
+                    []
+
+                one :: rest ->
+                    if isOpen one then
+                        one :: go room rest
+
+                    else if room > 0 then
+                        one :: go (room - 1) rest
+
+                    else
+                        go 0 rest
+    in
+    go (50 - List.length (List.filter isOpen items)) items
+
+
+
+-- GIVING
+
+
+{-| Say hello to those we did not know before. They may have had gifts for us that were
+lost, from before this app was here.
+-}
+greet : List Peers.Peer -> List Peers.Peer -> List Effect
+greet before people =
+    let
+        known =
+            List.map .id before
+
+        hello =
+            VList [ VVariant "Hello" [] ]
+    in
+    case List.filter (\peer -> not (List.member peer.id known)) people of
+        [] ->
+            []
+
+        [ only ] ->
+            [ Peers.to only.id hello ]
+
+        _ ->
+            [ Peers.toAll hello ]
+
+
+{-| Whether a gift may still be installed there. One that came to a busy node can be
+sent again.
+-}
+isOpenGift : Gift -> Bool
+isOpenGift gift =
+    case gift.progress of
+        Answered Busy ->
+            True
+
+        Answered _ ->
+            False
+
+        _ ->
+            True
+
+
+wantSource : Bytes -> Model -> ( Model, List Effect )
+wantSource id model =
+    let
+        problem words =
+            ( { model | problem = words }, [] )
+    in
+    case ( List.filter (\info -> info.name == model.chosen) model.apps, personOf model.to model ) of
+        ( [], _ ) ->
+            problem "Choose an app first."
+
+        ( _, Nothing ) ->
+            problem "Choose who gets it first."
+
+        ( info :: _, Just person ) ->
+            case info.whyNot of
+                Just why ->
+                    problem why
+
+                Nothing ->
+                    if List.length (List.filter isOpenGift model.gifts) >= mostOpenGifts then
+                        problem "Ten gifts are waiting for an answer already. Forget one of them first."
+
+                    else
+                        ( { model | wanted = Just { id = id, to = person.id, name = info.name, note = String.trim model.noteTyped } }
+                        , [ ReadSource info.name ]
+                        )
+
+
+{-| The source has come, so the gift can go. -}
+give : Time -> Name -> Maybe String -> Model -> ( Model, List Effect )
+give now name found model =
+    case ( model.wanted, found, List.filter (\info -> info.name == name) model.apps ) of
+        ( Just wanted, Just source, info :: _ ) ->
+            let
+                gift =
+                    { id = wanted.id
+                    , to = wanted.to
+                    , name = name
+                    , source = Box.put source
+                    , asks = info.grants
+                    , note = wanted.note
+                    , at = now
+                    , progress = OnItsWay
+                    }
+
+                next =
+                    { model | gifts = trim isOpenGift (gift :: model.gifts), wanted = Nothing, chosen = "", to = Bytes.empty, noteTyped = "" }
+            in
+            if wanted.name /= name then
+                ( model, [] )
+
+            else if List.any (\other -> other.to == gift.to && other.progress == OnItsWay) model.gifts then
+                -- Gifts to one person go one at a time, as each can fill a message.
+                ( next, [] )
+
+            else
+                ( next, [ Peers.to gift.to (VList [ writeOffer gift ]) ] )
+
+        _ ->
+            ( { model | wanted = Nothing, problem = "The source of " ++ name ++ " cannot be read." }, [] )
+
+
+sendAgain : Bytes -> Model -> ( Model, List Effect )
+sendAgain id model =
+    case List.filter (\gift -> gift.id == id && isOpenGift gift) model.gifts of
+        gift :: _ ->
+            ( { model | gifts = changeGift id (\one -> { one | progress = OnItsWay }) model.gifts }
+            , [ Peers.to gift.to (VList [ writeOffer gift ]) ]
+            )
+
+        [] ->
+            ( model, [] )
+
+
+changeGift : Bytes -> (Gift -> Gift) -> List Gift -> List Gift
+changeGift id change gifts =
+    List.map
+        (\gift ->
+            if gift.id == id then
+                change gift
+
+            else
+                gift
+        )
+        gifts
+
+
+
+-- WHAT PEERS SAY
+
+
+{-| Take in all parts of a message, and answer with one. The next gift goes with that
+answer once the last one has arrived.
+-}
+receive : Time -> Peers.Peer -> List Part -> Model -> ( Model, List Effect )
+receive now peer parts model =
+    let
+        ( after, answers, wantsNext ) =
+            List.foldl (takePart now peer) ( model, [], False ) parts
+
+        next =
+            if wantsNext then
+                List.filter (\gift -> gift.to == peer.id && gift.progress == OnItsWay) after.gifts
+                    |> List.last
+                    |> Maybe.map writeOffer
+
+            else
+                Nothing
+
+        all =
+            case next of
+                Just offer ->
+                    List.reverse (offer :: answers)
+
+                Nothing ->
+                    List.reverse answers
+    in
+    if List.isEmpty all then
+        ( after, [] )
+
+    else
+        ( after, [ Peers.to peer.id (VList all) ] )
+
+
+takePart : Time -> Peers.Peer -> Part -> ( Model, List Value, Bool ) -> ( Model, List Value, Bool )
+takePart now peer part ( model, answers, wantsNext ) =
+    let
+        -- Only the one a gift went to may say what became of it, and only once.
+        mine id gift =
+            gift.id == id && gift.to == peer.id
+
+        waitsFor id =
+            List.any (\gift -> mine id gift && gift.progress == OnItsWay) model.gifts
+
+        changed id progress =
+            { model
+                | gifts =
+                    List.map
+                        (\gift ->
+                            if mine id gift && (gift.progress == OnItsWay || gift.progress == Arrived) then
+                                emptied { gift | progress = progress }
+
+                            else
+                                gift
+                        )
+                        model.gifts
+            }
+    in
+    case part of
+        HelloPart ->
+            ( { model
+                | gifts =
+                    List.map
+                        (\gift ->
+                            if gift.to == peer.id && gift.progress == Arrived then
+                                { gift | progress = OnItsWay }
+
+                            else
+                                gift
+                        )
+                        model.gifts
+              }
+            , answers
+            , True
+            )
+
+        GotPart id ->
+            ( changed id Arrived, answers, wantsNext || waitsFor id )
+
+        AnswerPart id decision ->
+            ( changed id (Answered decision), answers, wantsNext || waitsFor id )
+
+        OfferPart id read ->
+            let
+                ( after, answer ) =
+                    takeOffer peer id read model
+            in
+            ( after, answer :: answers, wantsNext )
+
+
+{-| Drop the source of a gift that nobody needs any more. -}
+emptied : Gift -> Gift
+emptied gift =
+    if isOpenGift gift then
+        gift
+
+    else
+        { gift | source = Box.put "" }
+
+
+{-| An offer always gets an answer, also one that came before. -}
+takeOffer : Peers.Peer -> Bytes -> Result String Offer -> Model -> ( Model, Value )
+takeOffer peer id read model =
+    let
+        openOnes =
+            List.filter isOpenOffer model.offers
+
+        isTooMany =
+            List.length openOnes >= mostOpenOffersInAll || List.length (List.filter (\offer -> offer.from == peer.id) openOnes) >= mostOpenOffers
+    in
+    case ( List.filter (\offer -> offer.id == id && offer.from == peer.id) model.offers, read ) of
+        ( known :: _, _ ) ->
+            case known.stage of
+                Settled decision ->
+                    ( model, writeAnswer id decision )
+
+                _ ->
+                    ( model, VVariant "Got" [ VBytes id ] )
+
+        ( [], Err why ) ->
+            ( model, writeAnswer id (DoesNotWork why) )
+
+        ( [], Ok offer ) ->
+            if isTooMany then
+                ( model, writeAnswer id Busy )
+
+            else if List.any (\other -> other.id == id) model.offers then
+                ( model, writeAnswer id (DoesNotWork "It came badly formed.") )
+
+            else
+                ( { model | offers = trim isOpenOffer (offer :: model.offers) }, VVariant "Got" [ VBytes id ] )
+
+
+
+-- DECIDING ABOUT OFFERS
+
+
+isOpenOffer : Offer -> Bool
+isOpenOffer offer =
+    case offer.stage of
+        Settled _ ->
+            False
+
+        _ ->
+            True
+
+
+changeOffer : Bytes -> (Offer -> Offer) -> List Offer -> List Offer
+changeOffer id change offers =
+    List.map
+        (\offer ->
+            if offer.id == id && isOpenOffer offer then
+                change offer
+
+            else
+                offer
+        )
+        offers
+
+
+{-| Ask the kernel to build an app and to let the owner decide. If it has it already,
+nothing happens.
+-}
+putForward : Model -> Offer -> Effect
+putForward model offer =
+    Propose offer.id { name = offer.name, source = Box.get offer.source, asks = offer.asks, from = nameOf offer.from model }
+
+
+decide : Bytes -> Decision -> Model -> ( Model, List Effect )
+decide id decision model =
+    case List.filter (\offer -> offer.id == id && isOpenOffer offer) model.offers of
+        offer :: _ ->
+            ( { model | offers = changeOffer id (\one -> { one | stage = Settled decision, source = Box.put "" }) model.offers }
+            , [ Peers.to offer.from (VList [ writeAnswer id decision ]) ]
+            )
+
+        [] ->
+            ( model, [] )
+
+
+personOf : Bytes -> Model -> Maybe Peers.Peer
+personOf id model =
+    List.head (List.filter (\peer -> peer.id == id) model.people)
+
+
+nameOf : Bytes -> Model -> String
+nameOf id model =
+    case personOf id model of
+        Just peer ->
+            peer.name
+
+        Nothing ->
+            "someone who is no peer now"
+
+
+
+-- MESSAGES
+
+
+writeOffer : Gift -> Value
+writeOffer gift =
+    VVariant "Offer" [ VBytes gift.id, VText gift.name, VText (Box.get gift.source), (Codec.list grantCodec).encode gift.asks, VText gift.note ]
+
+
+writeAnswer : Bytes -> Decision -> Value
+writeAnswer id decision =
+    VVariant "Answer" [ VBytes id, decisionCodec.encode decision ]
+
+
+{-| Make sense of one part of a message. Anything else is ignored, so that later
+versions can say more.
+-}
+readPart : Time -> Bytes -> Value -> Maybe Part
+readPart now from value =
+    case value of
+        VVariant "Hello" [] ->
+            Just HelloPart
+
+        VVariant "Got" [ VBytes id ] ->
+            Just (GotPart id)
+
+        VVariant "Answer" [ VBytes id, answer ] ->
+            Maybe.map (\decision -> AnswerPart id (shorten decision)) (Result.toMaybe (decisionCodec.decode answer))
+
+        VVariant "Offer" ((VBytes id) :: rest) ->
+            if Bytes.length id == 16 then
+                Just (OfferPart id (readOffer now from id rest))
+
+            else
+                Nothing
+
+        _ ->
+            Nothing
+
+
+readOffer : Time -> Bytes -> Bytes -> List Value -> Result String Offer
+readOffer now from id values =
+    case values of
+        [ VText name, VText source, asks, VText note ] ->
+            case (Codec.list grantCodec).decode asks of
+                Ok grants ->
+                    if not (isGiftName name) || List.length grants > 10 || List.any isControl grants then
+                        Err "Its name or what it asks for is badly formed."
+
+                    else if Bytes.length (String.toBytes source) > longestSource || String.length note > longestNote then
+                        Err "It is too large."
+
+                    else
+                        Ok
+                            { id = id
+                            , from = from
+                            , name = name
+                            , source = Box.put source
+                            , asks = grants
+                            , note = note
+                            , at = now
+                            , stage = New
+                            }
+
+                Err _ ->
+                    Err "It asks for something that is not known there."
+
+        _ ->
+            Err "It came badly formed."
+
+
+shorten : Decision -> Decision
+shorten decision =
+    case decision of
+        DoesNotWork why ->
+            DoesNotWork (String.left 300 why)
+
+        _ ->
+            decision
+
+
+
+-- SCREEN
+
+
+view : Model -> Html Msg
+view model =
+    Html.div []
+        [ Html.h1 [] [ Html.text "Give" ]
+        , Html.p [ Html.class "banner" ] [ Html.text model.problem ]
+        , if List.isEmpty model.offers then
+            Html.none
+
+          else
+            Html.section []
+                [ Html.h2 [] [ Html.text "Offered to you" ]
+                , Html.ul [] (List.map (viewOffer model) model.offers)
+                ]
+        , Html.h2 [] [ Html.text "Give an app" ]
+        , Html.p [ Html.class "quiet" ] [ Html.text "To someone you know. They see what it asks for before it is installed. Once it has arrived it is theirs, so you cannot take it back or change it." ]
+        , if List.isEmpty model.apps then
+            Html.p [] [ Html.text "Give cannot see your apps. It needs the grant GiveApps when it is installed." ]
+
+          else
+            Html.ul [] (List.map (viewApp model.chosen) model.apps)
+        , if List.isEmpty model.people then
+            Html.p []
+                [ Html.text "You have no peers yet. Invite someone in the network app. "
+                , Html.button [ Html.onClick Begin ] [ Html.text "Look again" ]
+                ]
+
+          else
+            Html.section []
+                [ Html.h2 [] [ Html.text "To" ]
+                , Html.ul [] (List.map (viewPerson model.to) model.people)
+                , Html.section [ Html.class "sign" ]
+                    [ Html.input [ Html.placeholder "Add a note", Html.value model.noteTyped, Html.onInput NoteTyped ] []
+                    , Html.button [ Html.class "main", Html.onClick GiveClicked ] [ Html.text "Give it" ]
+                    ]
+                ]
+        , if List.isEmpty model.gifts then
+            Html.none
+
+          else
+            Html.section []
+                [ Html.h2 [] [ Html.text "Given" ]
+                , Html.ul [] (List.map (viewGift model) model.gifts)
+                ]
+        ]
+
+
+viewApp : Name -> AppInfo -> Html Msg
+viewApp chosen info =
+    Html.li []
+        (Html.strong [] [ Html.text info.name ]
+            :: (case info.whyNot of
+                    Just why ->
+                        [ Html.span [ Html.class "said quiet" ] [ Html.text ("Cannot be given. " ++ why) ] ]
+
+                    Nothing ->
+                        [ Html.span [ Html.class "said" ] [ Html.text ("Code " ++ fingerprint info.hash) ]
+                        , viewChoice (chosen == info.name) (AppChosen info.name)
+                        ]
+               )
+        )
+
+
+viewPerson : Bytes -> Peers.Peer -> Html Msg
+viewPerson chosen peer =
+    Html.li []
+        [ Html.strong [] [ Html.text peer.name ]
+        , Html.span [] []
+        , viewChoice (chosen == peer.id) (PersonChosen peer.id)
+        ]
+
+
+viewChoice : Bool -> Msg -> Html Msg
+viewChoice isChosen msg =
+    if isChosen then
+        Html.button [ Html.class "main" ] [ Html.text "Chosen" ]
+
+    else
+        Html.button [ Html.onClick msg ] [ Html.text "Choose" ]
+
+
+viewGift : Model -> Gift -> Html Msg
+viewGift model gift =
+    let
+        person =
+            nameOf gift.to model
+
+        ( words, canSend ) =
+            case gift.progress of
+                OnItsWay ->
+                    ( "On its way.", True )
+
+                Arrived ->
+                    ( "It is there, but " ++ person ++ " has not decided yet.", False )
+
+                Answered Busy ->
+                    ( "Too many apps are waiting there. Try again later.", True )
+
+                Answered decision ->
+                    ( decided "there" decision, False )
+    in
+    Html.li []
+        [ Html.strong [] [ Html.text (gift.name ++ " to " ++ person) ]
+        , Html.span [ Html.class "said" ] [ Html.text (words ++ quoted gift.note) ]
+        , Html.span [ Html.class "choices" ]
+            [ if canSend then
+                Html.button [ Html.onClick (SendAgainClicked gift.id) ] [ Html.text "Send it again" ]
+
+              else
+                Html.none
+            , Html.button [ Html.onClick (ForgetClicked gift.id) ] [ Html.text "Forget" ]
+            ]
+        , Html.small [] [ Html.text (Time.toText gift.at) ]
+        ]
+
+
+viewOffer : Model -> Offer -> Html Msg
+viewOffer model offer =
+    let
+        look =
+            Html.button [ Html.class "main", Html.onClick (LookClicked offer.id) ] [ Html.text "Look at it" ]
+
+        ( words, buttons ) =
+            case offer.stage of
+                New ->
+                    ( nameOf offer.from model ++ " offers you this."
+                    , [ look, Html.button [ Html.onClick (NoThanksClicked offer.id) ] [ Html.text "No thanks" ] ]
+                    )
+
+                PutForward ->
+                    ( "Open \"new app\" in the menu to decide.", [ look ] )
+
+                Settled decision ->
+                    ( decided "here" decision, [] )
+    in
+    Html.li []
+        [ Html.strong [] [ Html.text (offer.name ++ " from " ++ nameOf offer.from model) ]
+        , Html.span [ Html.class "said" ] [ Html.text (words ++ quoted offer.note) ]
+        , Html.span [ Html.class "choices" ] buttons
+        , Html.small [] [ Html.text (Time.toText offer.at) ]
+        ]
+
+
+decided : String -> Decision -> String
+decided place decision =
+    case decision of
+        Installed ->
+            "Installed."
+
+        TurnedDown ->
+            "Turned down."
+
+        DoesNotWork why ->
+            "It does not work " ++ place ++ ". " ++ why
+
+        Busy ->
+            ""
+
+
+{-| A note is in quotation marks, as it is somebody's own words. -}
+quoted : String -> String
+quoted note =
+    if note == "" then
+        ""
+
+    else
+        " \"" ++ note ++ "\""
+
+
+
+-- CODECS
+
+
+codec : Codec Model
+codec =
+    Codec.record Model
+        |> Codec.field "people" .people (Codec.list peerCodec)
+        |> Codec.field "apps" .apps (Codec.list infoCodec)
+        |> Codec.field "gifts" .gifts (Codec.list giftCodec)
+        |> Codec.field "offers" .offers (Codec.list offerCodec)
+        |> Codec.field "chosen" .chosen Codec.string
+        |> Codec.field "to" .to Codec.bytes
+        |> Codec.field "noteTyped" .noteTyped Codec.string
+        |> Codec.field "wanted" .wanted (Codec.maybe wantedCodec)
+        |> Codec.field "problem" .problem Codec.string
+        |> Codec.done
+
+
+peerCodec : Codec Peers.Peer
+peerCodec =
+    Codec.record Peers.Peer
+        |> Codec.field "id" .id Codec.bytes
+        |> Codec.field "name" .name Codec.string
+        |> Codec.done
+
+
+infoCodec : Codec AppInfo
+infoCodec =
+    Codec.record AppInfo
+        |> Codec.field "name" .name Codec.string
+        |> Codec.field "size" .size Codec.int
+        |> Codec.field "hash" .hash Codec.bytes
+        |> Codec.field "grants" .grants (Codec.list grantCodec)
+        |> Codec.field "whyNot" .whyNot (Codec.maybe Codec.string)
+        |> Codec.done
+
+
+giftCodec : Codec Gift
+giftCodec =
+    Codec.record Gift
+        |> Codec.field "id" .id Codec.bytes
+        |> Codec.field "to" .to Codec.bytes
+        |> Codec.field "name" .name Codec.string
+        |> Codec.field "source" .source boxedText
+        |> Codec.field "asks" .asks (Codec.list grantCodec)
+        |> Codec.field "note" .note Codec.string
+        |> Codec.field "at" .at Codec.int
+        |> Codec.field "progress" .progress progressCodec
+        |> Codec.done
+
+
+offerCodec : Codec Offer
+offerCodec =
+    Codec.record Offer
+        |> Codec.field "id" .id Codec.bytes
+        |> Codec.field "from" .from Codec.bytes
+        |> Codec.field "name" .name Codec.string
+        |> Codec.field "source" .source boxedText
+        |> Codec.field "asks" .asks (Codec.list grantCodec)
+        |> Codec.field "note" .note Codec.string
+        |> Codec.field "at" .at Codec.int
+        |> Codec.field "stage" .stage stageCodec
+        |> Codec.done
+
+
+wantedCodec : Codec Wanted
+wantedCodec =
+    Codec.record Wanted
+        |> Codec.field "id" .id Codec.bytes
+        |> Codec.field "to" .to Codec.bytes
+        |> Codec.field "name" .name Codec.string
+        |> Codec.field "note" .note Codec.string
+        |> Codec.done
+
+
+boxedText : Codec (Box String)
+boxedText =
+    Codec.map Box.put Box.get Codec.string
+
+
+progressCodec : Codec Progress
+progressCodec =
+    { encode =
+        \progress ->
+            case progress of
+                OnItsWay ->
+                    VVariant "OnItsWay" []
+
+                Arrived ->
+                    VVariant "Arrived" []
+
+                Answered decision ->
+                    VVariant "Answered" [ decisionCodec.encode decision ]
+    , decode =
+        \value ->
+            case value of
+                VVariant "OnItsWay" [] ->
+                    Ok OnItsWay
+
+                VVariant "Arrived" [] ->
+                    Ok Arrived
+
+                VVariant "Answered" [ decision ] ->
+                    Result.map Answered (decisionCodec.decode decision)
+
+                _ ->
+                    Err "expected how far a gift is"
+    }
+
+
+stageCodec : Codec Stage
+stageCodec =
+    { encode =
+        \stage ->
+            case stage of
+                New ->
+                    VVariant "New" []
+
+                PutForward ->
+                    VVariant "PutForward" []
+
+                Settled decision ->
+                    VVariant "Settled" [ decisionCodec.encode decision ]
+    , decode =
+        \value ->
+            case value of
+                VVariant "New" [] ->
+                    Ok New
+
+                VVariant "PutForward" [] ->
+                    Ok PutForward
+
+                VVariant "Settled" [ decision ] ->
+                    Result.map Settled (decisionCodec.decode decision)
+
+                _ ->
+                    Err "expected how far an offer is"
+    }
+
+
+decisionCodec : Codec Decision
+decisionCodec =
+    { encode =
+        \decision ->
+            case decision of
+                Installed ->
+                    VVariant "Installed" []
+
+                TurnedDown ->
+                    VVariant "TurnedDown" []
+
+                DoesNotWork why ->
+                    VVariant "DoesNotWork" [ VText why ]
+
+                Busy ->
+                    VVariant "Busy" []
+    , decode =
+        \value ->
+            case value of
+                VVariant "Installed" [] ->
+                    Ok Installed
+
+                VVariant "TurnedDown" [] ->
+                    Ok TurnedDown
+
+                VVariant "DoesNotWork" [ VText why ] ->
+                    Ok (DoesNotWork why)
+
+                VVariant "Busy" [] ->
+                    Ok Busy
+
+                _ ->
+                    Err "expected a decision"
+    }
+
+
+grantCodec : Codec Grant
+grantCodec =
+    let
+        hostsCodec =
+            Codec.list Codec.string
+    in
+    { encode =
+        \grant ->
+            case grant of
+                Timers ->
+                    VVariant "Timers" []
+
+                WebServe ->
+                    VVariant "WebServe" []
+
+                WebFetch hosts ->
+                    VVariant "WebFetch" [ hostsCodec.encode hosts ]
+
+                PeerLink ->
+                    VVariant "PeerLink" []
+
+                Console ->
+                    VVariant "Console" []
+
+                Talk other ->
+                    VVariant "Talk" [ VText other ]
+
+                Admin ->
+                    VVariant "Admin" []
+
+                GiveApps ->
+                    VVariant "GiveApps" []
+    , decode =
+        \value ->
+            case value of
+                VVariant "Timers" [] ->
+                    Ok Timers
+
+                VVariant "WebServe" [] ->
+                    Ok WebServe
+
+                VVariant "WebFetch" [ hosts ] ->
+                    Result.map WebFetch (hostsCodec.decode hosts)
+
+                VVariant "PeerLink" [] ->
+                    Ok PeerLink
+
+                VVariant "Console" [] ->
+                    Ok Console
+
+                VVariant "Talk" [ VText other ] ->
+                    Ok (Talk other)
+
+                VVariant "Admin" [] ->
+                    Ok Admin
+
+                VVariant "GiveApps" [] ->
+                    Ok GiveApps
+
+                _ ->
+                    Err "expected a grant"
+    }

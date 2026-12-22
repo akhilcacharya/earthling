@@ -37,6 +37,13 @@ Bytes.toString (Bytes.fromString "é€🎉") == Just "é€🎉"
 Bytes.toString (Bytes.fromString (String.repeat 300 "a" ++ "é€🎉" ++ String.repeat 300 "b")) == Just (String.repeat 300 "a" ++ "é€🎉" ++ String.repeat 300 "b")
 Bytes.toString (Bytes.fromString (String.repeat 128 "a") ++ Bytes.fromList [ 128 ] ++ Bytes.fromString (String.repeat 200 "b")) == Nothing
 Bytes.toString (Bytes.fromString (String.repeat 255 "a") ++ Bytes.fromList [ 0xC3 ]) == Nothing
+Html.toText (Html.p [ Html.class "a\"b", Html.onClick 1 ] [ Html.text "<i>&'" ]) == "<p class=\"a&quot;b\">&lt;i&gt;&amp;&#39;</p>"
+Html.toText (Html.node "script" [] [ Html.text "x<y" ]) == "x&lt;y"
+Html.toText (Html.a [ Html.href "javascript:alert(1)", Html.attribute "onclick" "x" ] []) == "<a></a>"
+Html.toText (Html.input [ Html.attribute "name" "who" ] []) == "<input name=\"who\">"
+Http.formFields (Bytes.fromString "a=1&b=x%20y+z%C3%A9&c&d=1=2") == [ ( "a", "1" ), ( "b", "x y zé" ), ( "c", "" ), ( "d", "1=2" ) ]
+Http.formFields (Bytes.fromString "a=%ff&b=%4&c=%zz&d=%&%41=1") == [ ( "A", "1" ) ]
+Http.formFields Bytes.empty == []
 Bytes.concat (List.map (Bytes.fromInt 1) [ 1, 2, 3 ]) == Bytes.fromList [ 1, 2, 3 ]
 Bytes.slice 2 99 (Bytes.fromString "abcd") == Bytes.fromString "cd"
 Dict.toList (List.foldl (\n d -> Dict.insert (modBy 101 (n * 37)) n d) Dict.empty (List.range 1 100)) |> List.map Tuple.first |> (==) (List.range 1 100)

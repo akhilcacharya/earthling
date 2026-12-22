@@ -28,6 +28,7 @@ const (
 	bodyPeerBytes
 	bodyConsoleLine
 	bodyCommanded
+	bodyBuildDone
 )
 
 const (
@@ -40,6 +41,7 @@ const (
 	effectSendBytes
 	effectPrint
 	effectCommandDone
+	effectBuild
 )
 
 func body(tag uint32, fields ...core.Value) core.Value { return core.Tag(tag, fields...) }
@@ -280,7 +282,7 @@ func fromJSON(in any, depth int) (core.Value, error) {
 // "WebFetch localhost,example.com" or "Talk network".
 func grantValue(s string) (core.Value, error) {
 	name, arg, has := strings.Cut(s, " ")
-	simple := map[string]uint32{"Timers": 0, "WebServe": 1, "PeerLink": 3, "Console": 4, "Admin": 6}
+	simple := map[string]uint32{"Timers": 0, "WebServe": 1, "PeerLink": 3, "Console": 4, "Admin": 6, "GiveApps": 7}
 	if tag, ok := simple[name]; ok && !has {
 		return core.Tag(tag), nil
 	}
@@ -294,5 +296,5 @@ func grantValue(s string) (core.Value, error) {
 	case name == "Talk" && has:
 		return core.Tag(5, core.Bytes(arg)), nil
 	}
-	return nil, fmt.Errorf("there is no grant %q. Use Timers, WebServe, \"WebFetch host,host\", PeerLink, Console, \"Talk app\" or Admin", s)
+	return nil, fmt.Errorf("there is no grant %q. Use Timers, WebServe, \"WebFetch host,host\", PeerLink, Console, \"Talk app\", Admin or GiveApps", s)
 }

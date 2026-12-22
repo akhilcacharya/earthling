@@ -1,7 +1,8 @@
 module Kernel exposing (Kernel, Saved, SavedApp, kernel)
 
 {-| The kernel routes each event to the right app, checks what the app asks for,
-and installs, upgrades and removes apps.
+and installs, upgrades and removes apps. It also has a screen of its own, on which the
+owner decides about apps that others gave.
 -}
 
 import Driver exposing (Event, EventBody(..), Machine(..))
@@ -45,6 +46,8 @@ type alias State =
     , removed : Dict Name Value
     , nextId : Int
     , budget : Int
+    , proposals : List Pending
+    , card : Int
     }
 
 
@@ -65,6 +68,33 @@ type alias Alarm =
 type Waiting
     = ForFetch Name String
     | ForRequest Name
+
+
+{-| A new app that the app called `giver` put forward. `off` holds the grants that the
+owner has crossed out. These are not in `Saved`, so another kernel starts without them,
+and whoever put them forward can do so again.
+-}
+type alias Pending =
+    { giver : Name
+    , label : Bytes
+    , name : Name
+    , from : String
+    , source : Box String
+    , size : Int
+    , hash : Bytes
+    , asks : List Grant
+    , off : List Grant
+    , showSource : Bool
+    , stage : Stage
+    }
+
+
+{-| `Over` says what came of it, until the owner has seen that. -}
+type Stage
+    = Building Int
+    | Ready (Box Package)
+    | Broken String
+    | Over String
 
 
 {-| Something for an app to do. -}
@@ -97,6 +127,8 @@ kernel =
                 , removed = Dict.empty
                 , nextId = 1
                 , budget = 100000000
+                , proposals = []
+                , card = 0
                 }
     , restore = restore
     }
@@ -120,7 +152,7 @@ step state event =
         _ ->
             let
                 progress =
-                    showChanges (handle event begin)
+                    handle event begin |> showChanges |> showCard state
             in
             ( machine progress.state, List.reverse progress.effects )
 
@@ -183,6 +215,9 @@ handle event progress =
                 Nothing ->
                     progress
 
+        BuildDone id result ->
+            built id result progress
+
         Commanded id command ->
             case perform event command progress of
                 Ok ( done, next ) ->
@@ -216,7 +251,7 @@ holder grant state =
 
 
 {-| After a restart every socket and web request is gone, and so is any fetch that
-was under way. Timers are set again.
+was under way. Timers are set again, and builds started again.
 -}
 reboot : Event -> Progress -> Progress
 reboot event progress =
@@ -247,7 +282,7 @@ reboot event progress =
         (awake ++ List.filterMap lost (Dict.toList state.waiting))
         { progress
             | state = { state | sockets = Dict.empty, waiting = Dict.empty }
-            , effects = List.map set (Dict.toList state.timers)
+            , effects = List.map set (Dict.toList state.timers) ++ List.filterMap buildAgain state.proposals
         }
 
 
@@ -458,6 +493,10 @@ ask event name grants effect progress =
             if List.member (Talk other) grants || answers other then
                 ( progress, [ Give other (Told name value) ] )
 
+            else if List.member PeerLink grants then
+                -- A peer has an app that this node lacks. Its owner need not hear of it.
+                ( progress, [] )
+
             else
                 refused ("talk to " ++ other)
 
@@ -478,6 +517,27 @@ ask event name grants effect progress =
 
             else
                 refused "give commands"
+
+        ListApps ->
+            if List.member GiveApps grants then
+                ( progress, [ Give name (Apps (appInfos state)) ] )
+
+            else
+                refused "see your other apps"
+
+        ReadSource other ->
+            if List.member GiveApps grants then
+                ( progress, [ Give name (SourceOf other (Maybe.andThen sourceOf (Dict.get other state.apps))) ] )
+
+            else
+                refused "read the source of apps"
+
+        Propose label proposal ->
+            if List.member GiveApps grants then
+                propose name label proposal progress
+
+            else
+                refused "put new apps forward"
 
 
 {-| The host in a web address, without any port. -}
@@ -539,9 +599,23 @@ webRequest event id request progress =
             missing
 
 
+{-| What the menu shows. The kernel's own screen is there while it has something. -}
 appList : State -> Value
 appList state =
-    VRecord [ ( "apps", VList (List.map VText (Dict.keys state.apps)) ) ]
+    let
+        own =
+            if List.isEmpty state.proposals then
+                []
+
+            else
+                [ newApp ]
+    in
+    VRecord [ ( "apps", VList (List.map VText (Dict.keys state.apps ++ own)) ) ]
+
+
+listed : Progress -> Progress
+listed progress =
+    List.foldl (\id so -> emit (Driver.SocketSend id (appList so.state)) so) progress (Dict.keys progress.state.sockets)
 
 
 {-| Messages from the browser: `{ "open": app }` to watch an app, and a click or
@@ -567,6 +641,27 @@ socketMessage event id value progress =
                     sendScreen [ id ] name app [] watching
 
                 Nothing ->
+                    if name == newApp && not (List.isEmpty state.proposals) then
+                        sendCard [ id ] [] watching
+
+                    else
+                        -- The browser's list must be an old one.
+                        emit (Driver.SocketSend id (appList state)) progress
+
+        ( _, Just (VText "new app") ) ->
+            case ( get "version", get "handler" ) of
+                ( Just (VInt version), Just (VInt handler) ) ->
+                    if version == state.card then
+                        clickCard event handler progress
+
+                    else if List.isEmpty state.proposals then
+                        -- The browser may not know yet that the card is gone.
+                        sendCard [ id ] [ ( "stale", VInt version ) ] (emit (Driver.SocketSend id (appList state)) progress)
+
+                    else
+                        sendCard [ id ] [ ( "stale", VInt version ) ] progress
+
+                _ ->
                     progress
 
         ( _, Just (VText name) ) ->
@@ -649,16 +744,13 @@ perform event command progress =
     let
         state =
             progress.state
-
-        listed next =
-            List.foldl (\id so -> emit (Driver.SocketSend id (appList so.state)) so) next (Dict.keys next.state.sockets)
     in
     case command of
         Install name box grants ->
             if Dict.member name state.apps then
                 Err (name ++ " is already installed. Use upgrade.")
 
-            else if name == "" || String.contains "/" name then
+            else if name == "" || String.contains "/" name || name == newApp then
                 Err "That is not a name an app can have."
 
             else
@@ -679,8 +771,9 @@ perform event command progress =
                         Ok
                             ( "Installed " ++ name ++ "."
                             , { progress | state = { state | apps = Dict.insert name installed state.apps, removed = Dict.remove name state.removed } }
-                                |> work event [ Give name Started ]
                                 |> listed
+                                |> tellGivers event
+                                |> work event [ Give name Started ]
                             )
 
         Upgrade name box ->
@@ -689,17 +782,8 @@ perform event command progress =
                     Err (name ++ " is not installed.")
 
                 Just old ->
-                    saveApp state.budget name old
-                        |> Result.andThen (\saved -> loadApp state.budget { saved | package = box })
-                        |> Result.map
-                            (\new ->
-                                ( "Upgraded " ++ name ++ "."
-                                , { progress
-                                    | state = { state | apps = Dict.insert name { new | version = old.version + 1 } state.apps }
-                                    , touched = Set.insert name progress.touched
-                                  }
-                                )
-                            )
+                    upgrade event name old box old.grants progress
+                        |> Result.map (Tuple.pair ("Upgraded " ++ name ++ "."))
 
         Remove name ->
             case Dict.get name state.apps of
@@ -723,17 +807,19 @@ perform event command progress =
                                                 app /= name
                                 in
                                 ( "Removed " ++ name ++ ". Its last saved value is kept."
-                                , listed
-                                    { progress
-                                        | state =
-                                            { state
-                                                | apps = Dict.remove name state.apps
-                                                , timers = Dict.fromList kept
-                                                , waiting = Dict.filter (\_ w -> others w) state.waiting
-                                                , removed = Dict.insert name saved.model state.removed
-                                            }
-                                        , effects = List.map (\( id, _ ) -> Driver.CancelTimer id) gone ++ progress.effects
-                                    }
+                                , { progress
+                                    | state =
+                                        { state
+                                            | apps = Dict.remove name state.apps
+                                            , timers = Dict.fromList kept
+                                            , waiting = Dict.filter (\_ w -> others w) state.waiting
+                                            , removed = Dict.insert name saved.model state.removed
+                                            , proposals = List.filter (\one -> one.giver /= name) state.proposals
+                                        }
+                                    , effects = List.map (\( id, _ ) -> Driver.CancelTimer id) gone ++ progress.effects
+                                  }
+                                    |> listed
+                                    |> tellGivers event
                                 )
                             )
 
@@ -746,6 +832,25 @@ perform event command progress =
 
         ReplaceKernel _ ->
             Err "Only the command line can replace the kernel."
+
+
+{-| Give an app another package and other grants, but keep its data. -}
+upgrade : Event -> Name -> Installed -> Box Package -> List Grant -> Progress -> Result String Progress
+upgrade event name old box grants progress =
+    let
+        state =
+            progress.state
+    in
+    saveApp state.budget name old
+        |> Result.andThen (\saved -> loadApp state.budget { saved | package = box, grants = grants })
+        |> Result.map
+            (\new ->
+                { progress
+                    | state = { state | apps = Dict.insert name { new | version = old.version + 1 } state.apps }
+                    , touched = Set.insert name progress.touched
+                }
+                    |> tellGivers event
+            )
 
 
 {-| Packages lose the types of their apps, so give every one the same. Nothing but
@@ -864,5 +969,692 @@ restore saved =
                     , removed = Dict.fromList saved.removed
                     , nextId = saved.nextId
                     , budget = saved.budget
+                    , proposals = []
+                    , card = 0
                     }
             )
+
+
+-- APPS THAT OTHERS GAVE
+
+
+{-| The source of an app, if it was kept in its package. The runtime leaves it out if
+the app has several files.
+-}
+sourceOf : Installed -> Maybe String
+sourceOf app =
+    Maybe.map Box.get (App.open "source text" "source 1" (Box.get app.package))
+
+
+appInfos : State -> List AppInfo
+appInfos state =
+    let
+        info ( name, app ) =
+            let
+                source =
+                    sourceOf app
+
+                size =
+                    Bytes.length (String.toBytes (Maybe.withDefault "" source))
+
+                whyNot =
+                    if List.any isControl app.grants then
+                        Just "It has control of this node, so only the command line can install it."
+
+                    else if source == Nothing then
+                        Just "Its source was not kept. That is so for apps made of several files, and for those from before apps could be given."
+
+                    else if size > longestSource then
+                        Just "Its source is too long to give."
+
+                    else if not (isGiftName name) then
+                        Just "Its name may only have small letters, digits and spaces."
+
+                    else if not (areClear app.grants) then
+                        Just "It is allowed something that a gift cannot ask for, such as more than ten web addresses."
+
+                    else
+                        Nothing
+            in
+            { name = name, size = size, hash = (Box.get app.package).source, grants = app.grants, whyNot = whyNot }
+    in
+    List.map info (Dict.toList state.apps)
+
+
+{-| Whenever an app was installed, upgraded or removed. What the card says may depend
+on that, so it is a new one.
+-}
+tellGivers : Event -> Progress -> Progress
+tellGivers event progress =
+    let
+        givers =
+            List.filter (\( _, app ) -> List.member GiveApps app.grants) (Dict.toList progress.state.apps)
+    in
+    work event (List.map (\( name, _ ) -> Give name (Apps (appInfos progress.state))) givers) (changeCard identity progress)
+
+
+{-| Change the proposals. Each card has a number that was never used before, also not
+by an earlier kernel, so a click can only be for the card that the owner sees.
+-}
+changeCard : (List Pending -> List Pending) -> Progress -> Progress
+changeCard change progress =
+    let
+        state =
+            progress.state
+    in
+    { progress | state = { state | proposals = change state.proposals, card = state.nextId, nextId = state.nextId + 1 } }
+
+
+changePending : Pending -> (Pending -> Pending) -> Progress -> Progress
+changePending wanted change progress =
+    let
+        isWanted one =
+            one.giver == wanted.giver && one.label == wanted.label
+    in
+    changeCard
+        (List.map
+            (\one ->
+                if isWanted one then
+                    change one
+
+                else
+                    one
+            )
+        )
+        progress
+
+
+mostProposals : Int
+mostProposals =
+    3
+
+
+{-| An app puts a new one forward. Nothing it says is believed but where it matters
+little, which is who the new one is from.
+-}
+propose : Name -> Bytes -> Proposal -> Progress -> ( Progress, List Work )
+propose giver label proposal progress =
+    let
+        state =
+            progress.state
+
+        waiting =
+            List.filter (\one -> not (isOver one)) state.proposals
+
+        size =
+            Bytes.length (String.toBytes proposal.source)
+
+        isTooLong =
+            size > longestSource
+
+        id =
+            state.nextId
+
+        pending =
+            { giver = giver
+            , label = label
+            , name = proposal.name
+            , from = String.left 40 proposal.from
+            , source =
+                Box.put
+                    (if isTooLong then
+                        ""
+
+                     else
+                        proposal.source
+                    )
+            , size = size
+            , hash = Hash.sha256 (String.toBytes proposal.source)
+            , asks = List.foldr once [] proposal.asks
+            , off = []
+            , showSource = False
+            , stage =
+                if isTooLong then
+                    Broken ("Its source is longer than " ++ String.fromInt longestSource ++ " bytes.")
+
+                else
+                    Building id
+            }
+
+        once grant others =
+            if List.member grant others then
+                others
+
+            else
+                grant :: others
+
+        added =
+            changeCard (\list -> list ++ [ pending ]) { progress | state = { state | nextId = id + 1 } }
+    in
+    if List.any (\one -> one.giver == giver && one.label == label) state.proposals then
+        ( progress, [] )
+
+    else if List.length waiting >= mostProposals then
+        ( progress, [ Give giver (Decided label Busy) ] )
+
+    else if Bytes.length label > 64 || not (isGiftName proposal.name && areClear proposal.asks) then
+        ( progress, [ Give giver (Decided label (DoesNotWork "Its name or what it asks for is badly formed.")) ] )
+
+    else if isTooLong then
+        ( added, [] )
+
+    else
+        ( emit (Driver.Build id proposal.source) added, [] )
+
+
+isOver : Pending -> Bool
+isOver pending =
+    case pending.stage of
+        Over _ ->
+            True
+
+        _ ->
+            False
+
+
+areClear : List Grant -> Bool
+areClear grants =
+    List.length grants <= 10 && List.all isClear grants
+
+
+{-| Whether the words for a grant say what it is. A host is shown as it is written, so
+it must look like one.
+-}
+isClear : Grant -> Bool
+isClear grant =
+    let
+        isOfHost char =
+            (char >= 'a' && char <= 'z') || Char.isDigit char || char == '.' || char == '-'
+
+        isHost host =
+            (host /= "") && (Bytes.length (String.toBytes host) <= 100) && List.all isOfHost (String.toList host)
+    in
+    case grant of
+        WebFetch hosts ->
+            not (List.isEmpty hosts) && List.length hosts <= 10 && List.all isHost hosts
+
+        Talk other ->
+            isGiftName other
+
+        _ ->
+            True
+
+
+buildAgain : Pending -> Maybe Driver.Effect
+buildAgain pending =
+    case pending.stage of
+        Building id ->
+            Just (Driver.Build id (Box.get pending.source))
+
+        _ ->
+            Nothing
+
+
+built : Int -> Result String (Box Package) -> Progress -> Progress
+built id result progress =
+    let
+        stage =
+            case result of
+                Ok box ->
+                    case App.open "app" "app 1" (Box.get box) of
+                        Just app ->
+                            always (Ready box) (anyApp app)
+
+                        Nothing ->
+                            Broken "It does not hold an app."
+
+                Err why ->
+                    Broken (String.left 1000 why)
+    in
+    case List.filter (isBuilding id) progress.state.proposals of
+        pending :: _ ->
+            changePending pending (\one -> { one | stage = stage }) progress
+
+        [] ->
+            progress
+
+
+isBuilding : Int -> Pending -> Bool
+isBuilding id pending =
+    case pending.stage of
+        Building build ->
+            build == id
+
+        _ ->
+            False
+
+
+
+-- THE CARD FOR THEM
+
+
+type CardMsg
+    = SwitchClicked Grant
+    | ReadClicked
+    | InstallClicked
+    | NoThanksClicked
+    | NextClicked
+
+
+{-| Send the card to those who look at it, if it has changed. The menu has it only
+while there is one.
+-}
+showCard : State -> Progress -> Progress
+showCard before progress =
+    let
+        state =
+            progress.state
+
+        watchers =
+            Dict.toList state.sockets
+                |> List.filter (\( _, watched ) -> watched == newApp)
+                |> List.map Tuple.first
+    in
+    if state.card == before.card then
+        progress
+
+    else if List.isEmpty state.proposals then
+        if List.isEmpty before.proposals then
+            progress
+
+        else
+            listed progress
+
+    else if List.isEmpty before.proposals then
+        listed progress
+
+    else
+        sendCard watchers [] progress
+
+
+sendCard : List Int -> List ( String, Value ) -> Progress -> Progress
+sendCard watchers extra progress =
+    let
+        state =
+            progress.state
+
+        screen =
+            case Core.attempt (state.budget // 50) (\_ -> Html.toValue (viewCard state)) of
+                Ok drawn ->
+                    drawn
+
+                Err reason ->
+                    VText ("This screen " ++ failure reason ++ ".")
+
+        message =
+            VRecord ([ ( "app", VText newApp ), ( "version", VInt state.card ), ( "failures", VInt 0 ), ( "view", screen ) ] ++ extra)
+    in
+    List.foldl (\id so -> emit (Driver.SocketSend id message) so) progress watchers
+
+
+clickCard : Event -> Int -> Progress -> Progress
+clickCard event handler progress =
+    case ( progress.state.proposals, Html.handler handler (viewCard progress.state) ) of
+        ( pending :: _, Just make ) ->
+            actOnCard event (make "") pending progress
+
+        _ ->
+            progress
+
+
+actOnCard : Event -> CardMsg -> Pending -> Progress -> Progress
+actOnCard event msg pending progress =
+    let
+        over words decision so =
+            so
+                |> changePending pending (\one -> { one | stage = Over words, source = Box.put "" })
+                |> work event [ Give pending.giver (Decided pending.label decision) ]
+    in
+    case msg of
+        SwitchClicked grant ->
+            changePending pending
+                (\one ->
+                    { one
+                        | off =
+                            if List.member grant one.off then
+                                List.filter (\other -> other /= grant) one.off
+
+                            else
+                                grant :: one.off
+                    }
+                )
+                progress
+
+        ReadClicked ->
+            changePending pending (\one -> { one | showSource = not one.showSource }) progress
+
+        NoThanksClicked ->
+            case obstacle progress.state pending of
+                Just ( _, decision ) ->
+                    over "Nothing was changed." decision progress
+
+                Nothing ->
+                    over ("You turned down " ++ pending.name ++ ".") TurnedDown progress
+
+        NextClicked ->
+            changeCard (List.drop 1) progress
+
+        InstallClicked ->
+            case ( pending.stage, obstacle progress.state pending ) of
+                ( Ready box, Nothing ) ->
+                    let
+                        allowed =
+                            List.filter (\grant -> not (List.member grant pending.off)) pending.asks
+
+                        done =
+                            if Dict.member pending.name progress.state.apps then
+                                "Replaced "
+
+                            else
+                                "Installed "
+
+                        -- Whoever gave it is told first, as the new app may use up all the
+                        -- runs that this event has. If it fails, none of this happened.
+                        told =
+                            over (done ++ pending.name ++ ". It is in the menu.") App.Installed progress
+
+                        result =
+                            case Dict.get pending.name told.state.apps of
+                                Just old ->
+                                    upgrade event pending.name old box allowed told
+
+                                Nothing ->
+                                    perform event (Install pending.name box allowed) told
+                                        |> Result.map Tuple.second
+                    in
+                    case result of
+                        Ok next ->
+                            next
+
+                        Err why ->
+                            -- The new app may have written the reason, and may have put the
+                            -- saved data in it. So only the owner gets to read it.
+                            over (String.left 1000 why) (DoesNotWork "It could not take the place of an app that is there already.") progress
+
+                _ ->
+                    progress
+
+
+{-| Why an app cannot be installed whatever the owner clicks, and what to tell whoever
+gave it.
+-}
+obstacle : State -> Pending -> Maybe ( String, Decision )
+obstacle state pending =
+    let
+        grantsThere =
+            Maybe.withDefault [] (Maybe.map .grants (Dict.get pending.name state.apps))
+
+        hashThere =
+            Maybe.map (\app -> (Box.get app.package).source) (Dict.get pending.name state.apps)
+
+        -- The same app can come again to be allowed what was crossed out before.
+        asksNoMore =
+            List.all (\grant -> List.member grant grantsThere) pending.asks
+
+        toControl =
+            "It asks for control of a node. That can only be given from the command line."
+    in
+    case pending.stage of
+        Broken why ->
+            Just ( "It does not work. " ++ why, DoesNotWork why )
+
+        _ ->
+            if hashThere == Just pending.hash && asksNoMore then
+                Just ( "You already have exactly this.", App.Installed )
+
+            else if List.any isControl grantsThere then
+                Just
+                    ( "Your " ++ pending.name ++ " has control of this node. Only the command line can replace it."
+                    , DoesNotWork "The app that has this name there cannot be replaced."
+                    )
+
+            else if List.any isControl pending.asks then
+                Just ( toControl, DoesNotWork toControl )
+
+            else
+                Nothing
+
+
+{-| What a grant lets an app do, in words that follow "to". -}
+inWords : Name -> Grant -> String
+inWords name grant =
+    case grant of
+        Timers ->
+            "set timers"
+
+        WebServe ->
+            "answer anyone on the web at /apps/" ++ name
+
+        WebFetch hosts ->
+            "fetch from " ++ String.join ", " hosts
+
+        Talk "network" ->
+            "send to your peers and hear from them"
+
+        Talk other ->
+            "talk to your app " ++ other
+
+        PeerLink ->
+            "send anything to any address"
+
+        Console ->
+            "read and write in the window this node runs in"
+
+        Admin ->
+            "install, change and remove apps"
+
+        GiveApps ->
+            "read the source of your apps and put new ones forward"
+
+
+{-| What an app does not ask for, of what is worth knowing. -}
+notAsked : List Grant -> List String
+notAsked asks =
+    let
+        isAbout grant =
+            case grant of
+                Timers ->
+                    "set timers"
+
+                WebServe ->
+                    "answer anyone on the web"
+
+                WebFetch _ ->
+                    "fetch from the web"
+
+                Talk "network" ->
+                    "send to your peers"
+
+                Talk _ ->
+                    "talk to your other apps"
+
+                _ ->
+                    ""
+
+        asked =
+            List.map isAbout asks
+    in
+    List.filter (\words -> not (List.member words asked))
+        [ "send to your peers", "answer anyone on the web", "fetch from the web", "talk to your other apps", "set timers" ]
+
+
+{-| It shows one proposal, the oldest. After a decision it says so first, with the
+button for the next one in another place, so that a double click cannot decide twice.
+-}
+viewCard : State -> Html CardMsg
+viewCard state =
+    case state.proposals of
+        [] ->
+            Html.none
+
+        pending :: others ->
+            let
+                more =
+                    case List.length others of
+                        0 ->
+                            Html.none
+
+                        n ->
+                            Html.p [ Html.class "quiet" ] [ Html.text (String.fromInt n ++ " more after this one.") ]
+            in
+            case pending.stage of
+                Over words ->
+                    Html.div []
+                        [ Html.h1 [] [ Html.text "New app" ]
+                        , Html.p [ Html.class "banner" ] [ Html.text words ]
+                        , more
+                        , Html.div []
+                            [ Html.div []
+                                [ Html.button [ Html.onClick NextClicked ]
+                                    [ Html.text
+                                        (if List.isEmpty others then
+                                            "Close"
+
+                                         else
+                                            "Next"
+                                        )
+                                    ]
+                                ]
+                            ]
+                        ]
+
+                _ ->
+                    Html.div []
+                        ([ Html.h1 [] [ Html.text ("New app: " ++ pending.name) ]
+                         , Html.p [] [ Html.text ("Your app " ++ pending.giver ++ " says that this one is from \"" ++ pending.from ++ "\".") ]
+                         , more
+                         ]
+                            ++ viewPending state pending
+                        )
+
+
+viewPending : State -> Pending -> List (Html CardMsg)
+viewPending state pending =
+    let
+        old =
+            Dict.get pending.name state.apps
+
+        inTheWay =
+            obstacle state pending
+
+        others =
+            notAsked pending.asks
+    in
+    [ Html.h2 [] [ Html.text "It asks to" ]
+    , if List.isEmpty pending.asks then
+        Html.p [] [ Html.text "Do nothing outside its own screen. It can only keep what you put in it." ]
+
+      else
+        Html.ul [ Html.class "asks" ] (List.map (viewAsk pending old) pending.asks)
+    , if List.isEmpty others then
+        Html.none
+
+      else
+        Html.p [ Html.class "quiet" ] [ Html.text ("It does not ask to: " ++ String.join ", " others ++ ".") ]
+    , Html.h2 [] [ Html.text "Do you want it?" ]
+    , Html.p [] [ Html.text (warning state pending inTheWay) ]
+    , Html.ul [] [ viewChoice pending (Dict.member pending.name state.apps) inTheWay ]
+    , Html.p [ Html.class "quiet" ] [ Html.text "Take apps only from people you know. What you allow limits what it can reach, but not how much of this node's time and space it uses. The code comes from its source, so whoever gave it to you can read theirs out to make sure that it is the same app." ]
+    , Html.p []
+        [ Html.button [ Html.onClick ReadClicked ]
+            [ Html.text
+                (if pending.showSource then
+                    "Hide the source"
+
+                 else
+                    "Read it"
+                )
+            ]
+        ]
+    , if pending.showSource then
+        Html.code [ Html.class "source" ] [ Html.text (Box.get pending.source) ]
+
+      else
+        Html.none
+    ]
+
+
+viewAsk : Pending -> Maybe Installed -> Grant -> Html CardMsg
+viewAsk pending old grant =
+    let
+        isNew =
+            case old of
+                Just app ->
+                    not (List.member grant app.grants)
+
+                Nothing ->
+                    False
+
+        ( state, change ) =
+            if List.member grant pending.off then
+                ( "Not allowed", "Allow" )
+
+            else
+                ( "Allowed", "Do not allow" )
+    in
+    Html.li []
+        [ Html.strong [] [ Html.text (inWords pending.name grant) ]
+        , Html.span [ Html.class "said" ]
+            [ Html.text
+                (if isNew then
+                    state ++ ". This is new."
+
+                 else
+                    state
+                )
+            ]
+        , Html.button [ Html.onClick (SwitchClicked grant) ] [ Html.text change ]
+        ]
+
+
+{-| What the owner should know before a decision. -}
+warning : State -> Pending -> Maybe ( String, Decision ) -> String
+warning state pending inTheWay =
+    case inTheWay of
+        Just ( words, _ ) ->
+            words
+
+        Nothing ->
+            if Dict.member pending.name state.apps then
+                "This takes the place of your " ++ pending.name ++ " and gets everything saved in it. If it cannot read that, nothing changes."
+
+            else if Dict.member pending.name state.removed then
+                "You once had an app called " ++ pending.name ++ ". Its saved data will be deleted."
+
+            else
+                ""
+
+
+{-| The decision is a row of a list, as the browser drops a late click on a row that
+says something else by then.
+-}
+viewChoice : Pending -> Bool -> Maybe ( String, Decision ) -> Html CardMsg
+viewChoice pending isThere inTheWay =
+    let
+        install =
+            case ( pending.stage, inTheWay ) of
+                ( Building _, Nothing ) ->
+                    Html.span [ Html.class "quiet" ] [ Html.text "Building it..." ]
+
+                ( Ready _, Nothing ) ->
+                    Html.button [ Html.class "main", Html.onClick InstallClicked ]
+                        [ Html.text
+                            (if isThere then
+                                "Replace"
+
+                             else
+                                "Install"
+                            )
+                        ]
+
+                _ ->
+                    Html.span [] []
+    in
+    Html.li []
+        [ Html.strong [] [ Html.text pending.name ]
+        , Html.span [ Html.class "said" ] [ Html.text (String.fromInt pending.size ++ " bytes of source, code " ++ fingerprint pending.hash) ]
+        , Html.span [ Html.class "choices" ]
+            [ install
+            , Html.button [ Html.onClick NoThanksClicked ] [ Html.text "No thanks" ]
+            ]
+        ]

@@ -1,0 +1,1489 @@
+module Together exposing (Do(..), Model, Msg, Rules, together)
+
+{-| Turns the rules of an app for one person into an app for two, on two nodes. Either
+can make changes while the other is away.
+
+It works because rules are plain functions: two nodes that apply the same changes in
+the same order must end with the same thing. So the nodes only send each other their
+changes, and all the work here is to agree on the order. Clocks are never used.
+
+An app made with this needs the grant `Talk network`. Without a network app it still
+works, for one.
+-}
+
+
+{-| What an app has to say about itself.
+
+  - `version` goes up whenever `act` or a codec changes, so that nodes with different
+    rules wait for each other. `thing` is what people call one of these, such as
+    `list`, and `first` is the title of the one that is there from the start.
+  - `act` makes a change. It gets an id made for that change, the same on both nodes,
+    for anything new. Nothing may differ between the nodes, so it is not told the time
+    or whose change it is. A change says how things should be, never "the other way
+    round", or two people ticking something at once would untick it. It must allow for
+    changes to things that are gone, and be quick, as up to 400 may be made in one event.
+  - `view` can read what is being typed in a field by the field's name: Nothing until
+    something is typed.
+  - `model` also reads what others send, so it must refuse what is too large to show.
+
+-}
+type alias Rules model msg =
+    { version : Int
+    , thing : String
+    , first : String
+    , init : model
+    , act : Bytes -> msg -> model -> model
+    , view : (String -> Maybe String) -> model -> Html (Do msg)
+    , model : Codec model
+    , msg : Codec msg
+    }
+
+
+{-| What a screen can do. `Typed` puts text in a named field, which stays on this
+node. `Forget` empties a field. `Did` makes a change, and empties some fields.
+-}
+type Do msg
+    = Typed String String
+    | Forget String
+    | Did (List String) msg
+
+
+{-| A change. `number` counts the changes of whoever made it. `count` is one more than
+the highest count its maker had seen.
+
+All changes are in order of count. Where two are equal, the starter's comes first: the
+one who shared the sheet.
+-}
+type alias Move msg =
+    { number : Int, count : Int, starter : Bool, msg : msg }
+
+
+{-| `Parted` means that the copies can no longer be made equal. Then nothing is passed
+on until someone starts again.
+-}
+type With
+    = Alone
+    | Offered Bytes
+    | Shared Bytes
+    | Parted Bytes
+
+
+{-| One thing that can be shared.
+
+`agreed` has every change with a count up to `upTo`, and nothing older can come any
+more. `since` has the later ones, in order, and `now` is `agreed` with those made too.
+
+`sent` and `got` are the numbers of the last change made here and of the last one that
+came. `unheard` has the changes made here that the other may not have. `asked` is the
+highest number that was known when we last asked for missing ones, and `theirs` is the
+other's version if it is not ours.
+-}
+type alias Sheet model msg =
+    { id : Bytes
+    , title : String
+    , with : With
+    , starter : Bool
+    , agreed : model
+    , upTo : Int
+    , since : List (Move msg)
+    , now : model
+    , clock : Int
+    , sent : Int
+    , got : Int
+    , unheard : List (Move msg)
+    , asked : Int
+    , theirs : Maybe Int
+    }
+
+
+type alias Offer =
+    { from : Bytes
+    , id : Bytes
+    , title : String
+    , version : Int
+    , upTo : Int
+    , sent : Int
+    , model : Value
+    }
+
+
+type alias Model model msg =
+    { linked : Bool
+    , people : List Peers.Peer
+    , sheets : List (Sheet model msg)
+    , showing : Bytes
+    , fields : Dict String String
+    , offers : List Offer
+    , newTitle : String
+    , removing : Bool
+    , note : String
+    }
+
+
+type Msg msg
+    = Begin
+    | News Peers.News
+    | Inside (Do msg)
+    | ShowClicked Bytes
+    | TitleTyped String
+    | NewClicked
+    | ShareClicked Bytes
+    | StopClicked
+    | StartAgainClicked
+    | TryAgainClicked Bytes
+    | RemoveClicked Bool
+    | ReallyRemoveClicked
+    | JoinClicked Bytes
+    | DeclineClicked Bytes
+    | LookAgainClicked
+
+
+together : Rules model msg -> App (Model model msg) (Msg msg)
+together rules =
+    { init =
+        { linked = False
+        , people = []
+        , sheets = []
+        , showing = Bytes.empty
+        , fields = Dict.empty
+        , offers = []
+        , newTitle = ""
+        , removing = False
+        , note = ""
+        }
+    , incoming = incoming
+    , update = update rules
+    , view = view rules
+    , codec = modelCodec rules
+    }
+
+
+mostSheets : Int
+mostSheets =
+    20
+
+
+mostOffers : Int
+mostOffers =
+    5
+
+
+{-| How many changes can wait for someone who is away. -}
+mostWaiting : Int
+mostWaiting =
+    200
+
+
+{-| The most bytes that a sheet, or the changes waiting for someone, may take. The
+network app carries messages of up to 60 kB.
+-}
+mostBytes : Int
+mostBytes =
+    40000
+
+
+longestTitle : Int
+longestTitle =
+    40
+
+
+
+-- UPDATE
+
+
+incoming : Incoming -> Maybe (Msg msg)
+incoming event =
+    case event of
+        Started ->
+            Just Begin
+
+        Told "network" value ->
+            Maybe.map News (Peers.read value)
+
+        _ ->
+            Nothing
+
+
+update : Rules model msg -> Context -> Msg msg -> Model model msg -> ( Model model msg, List Effect )
+update rules context msg old =
+    let
+        model =
+            case msg of
+                News _ ->
+                    old
+
+                Inside (Typed _ _) ->
+                    old
+
+                TitleTyped _ ->
+                    old
+
+                _ ->
+                    { old | note = "", removing = False }
+
+        -- Do something to the sheet on the screen, and send what that gives.
+        withShown f =
+            case shown model of
+                Just sheet ->
+                    f sheet
+
+                Nothing ->
+                    ( model, [] )
+
+        fresh sheet =
+            startAfresh context sheet
+
+        withOffer id f =
+            case List.head (List.filter (\offer -> offer.id == id) model.offers) of
+                Just offer ->
+                    f offer { model | offers = List.filter (\other -> other.id /= id) model.offers }
+
+                Nothing ->
+                    ( model, [] )
+    in
+    case msg of
+        Begin ->
+            ( { model | sheets = [ newSheet rules context rules.first ] }, [ Peers.ask ] )
+
+        News (Peers.Everyone _ people) ->
+            meet rules people model
+
+        News (Peers.From peer (VList parts)) ->
+            let
+                ( after, replies ) =
+                    List.foldl (receive rules context peer) ( model, [] ) parts
+            in
+            ( after, send peer.id replies )
+
+        News _ ->
+            ( model, [] )
+
+        Inside (Typed name words) ->
+            ( { model | fields = Dict.insert name words model.fields }, [] )
+
+        Inside (Forget name) ->
+            ( { model | fields = Dict.remove name model.fields }, [] )
+
+        Inside (Did names change) ->
+            withShown
+                (\sheet ->
+                    case make rules change sheet of
+                        Just ( next, parts ) ->
+                            ( replace sheet.id next { model | fields = List.foldl Dict.remove model.fields names }
+                            , sendTo sheet parts
+                            )
+
+                        Nothing ->
+                            ( { model | note = noRoom (nameOf (partner sheet) model) sheet }, [] )
+                )
+
+        ShowClicked id ->
+            ( { model | showing = id }, [] )
+
+        TitleTyped words ->
+            ( { model | newTitle = words }, [] )
+
+        NewClicked ->
+            let
+                title =
+                    String.left longestTitle (String.trim model.newTitle)
+
+                sheet =
+                    newSheet rules context title
+            in
+            if title == "" then
+                ( { model | note = "Give the new " ++ rules.thing ++ " a name first." }, [] )
+
+            else if List.length model.sheets >= mostSheets then
+                ( { model | note = full rules }, [] )
+
+            else
+                ( { model | sheets = model.sheets ++ [ sheet ], showing = sheet.id, newTitle = "" }, [] )
+
+        ShareClicked id ->
+            withShown (share rules id model)
+
+        StopClicked ->
+            withShown (\sheet -> ( replace sheet.id (fresh sheet) model, sendTo sheet [ left sheet.id ] ))
+
+        StartAgainClicked ->
+            withShown
+                (\sheet ->
+                    let
+                        ( next, effects ) =
+                            share rules (partner sheet) (replace sheet.id (fresh sheet) model) (fresh sheet)
+                    in
+                    ( next, sendTo sheet [ left sheet.id ] ++ effects )
+                )
+
+        TryAgainClicked id ->
+            ( model, send id (hello rules id model) )
+
+        RemoveClicked removing ->
+            ( { model | removing = removing }, [] )
+
+        ReallyRemoveClicked ->
+            withShown
+                (\sheet ->
+                    ( { model | sheets = List.filter (\other -> other.id /= sheet.id) model.sheets }
+                    , sendTo sheet [ left sheet.id ]
+                    )
+                )
+
+        JoinClicked id ->
+            if List.length model.sheets >= mostSheets then
+                ( { model | note = full rules }, [] )
+
+            else
+                withOffer id (join rules)
+
+        DeclineClicked id ->
+            withOffer id (\offer next -> ( next, send offer.from [ left id ] ))
+
+        LookAgainClicked ->
+            ( model, [ Peers.ask ] )
+
+
+noRoom : String -> Sheet model msg -> String
+noRoom name sheet =
+    name ++ " has not had your last " ++ changesOf (List.length sheet.unheard) ++ " yet, and no more can wait. Until " ++ name ++ " is back, you can change this only if you stop sharing it."
+
+
+full : Rules model msg -> String
+full rules =
+    "You already have " ++ String.fromInt mostSheets ++ ", which is the most there can be. Remove a " ++ rules.thing ++ " first."
+
+
+{-| The sheet on the screen: the chosen one, or else the first. -}
+shown : Model model msg -> Maybe (Sheet model msg)
+shown model =
+    List.head (List.filter (\sheet -> sheet.id == model.showing) model.sheets ++ model.sheets)
+
+
+{-| Put a sheet where another was. It may have a new id. -}
+replace : Bytes -> Sheet model msg -> Model model msg -> Model model msg
+replace id next model =
+    { model
+        | sheets =
+            List.map
+                (\sheet ->
+                    if sheet.id == id then
+                        next
+
+                    else
+                        sheet
+                )
+                model.sheets
+        , showing =
+            if model.showing == id then
+                next.id
+
+            else
+                model.showing
+    }
+
+
+{-| Several parts go as one message, as an event may start only a few runs of apps. -}
+send : Bytes -> List Value -> List Effect
+send id parts =
+    if List.isEmpty parts then
+        []
+
+    else
+        [ Peers.to id (VList parts) ]
+
+
+sendTo : Sheet model msg -> List Value -> List Effect
+sendTo sheet parts =
+    if sheet.with == Alone then
+        []
+
+    else
+        send (partner sheet) parts
+
+
+partner : Sheet model msg -> Bytes
+partner sheet =
+    case sheet.with of
+        Alone ->
+            Bytes.empty
+
+        Offered id ->
+            id
+
+        Shared id ->
+            id
+
+        Parted id ->
+            id
+
+
+nameOf : Bytes -> Model model msg -> String
+nameOf id model =
+    case List.head (List.filter (\peer -> peer.id == id) model.people) of
+        Just peer ->
+            peer.name
+
+        Nothing ->
+            "someone who is no longer your peer"
+
+
+
+-- SHEETS
+
+
+newSheet : Rules model msg -> Context -> String -> Sheet model msg
+newSheet rules context title =
+    { id = Bytes.left 16 context.random
+    , title = title
+    , with = Alone
+    , starter = True
+    , agreed = rules.init
+    , upTo = 0
+    , since = []
+    , now = rules.init
+    , clock = 0
+    , sent = 0
+    , got = 0
+    , unheard = []
+    , asked = 0
+    , theirs = Nothing
+    }
+
+
+{-| A copy that is only ours. It gets an id of its own, as the ids of changes come from
+the sheet's, and the other side may go on with the old one.
+-}
+startAfresh : Context -> Sheet model msg -> Sheet model msg
+startAfresh context sheet =
+    { sheet
+        | id = Bytes.left 16 (Hash.sha256 (context.random ++ sheet.id))
+        , with = Alone
+        , starter = True
+        , agreed = sheet.now
+        , upTo = sheet.clock
+        , since = []
+        , sent = sheet.sent + sheet.got
+        , got = 0
+        , unheard = []
+        , asked = 0
+        , theirs = Nothing
+    }
+
+
+part : Sheet model msg -> ( Sheet model msg, List Value )
+part sheet =
+    ( { sheet
+        | with = Parted (partner sheet)
+        , agreed = sheet.now
+        , upTo = sheet.clock
+        , since = []
+        , unheard = []
+        , theirs = Nothing
+      }
+    , [ differ sheet.id ]
+    )
+
+
+{-| Make a change to a model. -}
+perform : Rules model msg -> Bytes -> Move msg -> model -> model
+perform rules sheet move model =
+    let
+        author =
+            if move.starter then
+                0
+
+            else
+                1
+
+        id =
+            Bytes.left 8 (Hash.sha256 (sheet ++ Bytes.fromInt 1 author ++ Bytes.fromInt 8 move.number))
+    in
+    rules.act id move.msg model
+
+
+{-| Something short that two equal models have in common, and others do not. -}
+mark : Rules model msg -> Sheet model msg -> Bytes
+mark rules sheet =
+    Hash.sha256 (Value.toBytes (rules.model.encode sheet.agreed))
+
+
+{-| A change made here. It comes after all others, so nothing has to be done again.
+Nothing if too much is waiting already.
+-}
+make : Rules model msg -> msg -> Sheet model msg -> Maybe ( Sheet model msg, List Value )
+make rules change sheet =
+    let
+        move =
+            { number = sheet.sent + 1, count = sheet.clock + 1, starter = sheet.starter, msg = change }
+
+        now =
+            perform rules sheet.id move sheet.now
+
+        next =
+            { sheet | now = now, clock = move.count, sent = move.number }
+
+        waiting =
+            { next | since = sheet.since ++ [ move ], unheard = sheet.unheard ++ [ move ] }
+
+        hasRoom _ =
+            List.length waiting.unheard <= mostWaiting && size (moves rules sheet waiting.unheard) <= mostBytes
+
+        justUs =
+            Just ( { next | agreed = now, upTo = move.count }, [] )
+    in
+    case sheet.with of
+        Alone ->
+            justUs
+
+        Parted _ ->
+            justUs
+
+        Offered _ ->
+            -- Whoever joins asks for these.
+            if hasRoom () then
+                Just ( waiting, [] )
+
+            else
+                Nothing
+
+        Shared _ ->
+            if hasRoom () then
+                Just ( waiting, [ moves rules sheet [ move ] ] )
+
+            else
+                Nothing
+
+
+size : Value -> Int
+size value =
+    Bytes.length (Value.toBytes value)
+
+
+{-| Changes have come, from someone who got ours up to `theirGot`. -}
+arrive : Rules model msg -> Int -> List Value -> Sheet model msg -> ( Sheet model msg, List Value )
+arrive rules theirGot parts before =
+    let
+        sheet =
+            confirm theirGot before
+
+        came =
+            if theirGot > sheet.sent then
+                Impossible
+
+            else
+                follow rules sheet (sheet.got + 1) sheet.upTo parts []
+    in
+    case came of
+        Missing number ->
+            askAgain rules number sheet
+
+        Impossible ->
+            part sheet
+
+        Fine [] ->
+            ( sheet, [ heard rules sheet ] )
+
+        Fine new ->
+            let
+                -- The other's later changes will all have higher counts, and so will
+                -- ours. So nothing can come before the last of these any more.
+                last =
+                    List.foldl (\move _ -> move.count) 0 new
+
+                next =
+                    settle rules
+                        last
+                        { sheet
+                            | since = inOrder sheet.since new
+                            , clock = max sheet.clock last
+                            , got = sheet.got + List.length new
+                        }
+
+                done =
+                    { next | now = List.foldl (perform rules sheet.id) next.agreed next.since }
+            in
+            ( done, [ heard rules done ] )
+
+
+type Arrived msg
+    = Fine (List (Move msg))
+    | Missing Int
+    | Impossible
+
+
+{-| Read changes, leaving out those we have. The first new one must have the number
+`next`, and every count must be above the one before it.
+-}
+follow : Rules model msg -> Sheet model msg -> Int -> Int -> List Value -> List (Move msg) -> Arrived msg
+follow rules sheet next above parts done =
+    case parts of
+        [] ->
+            Fine (List.reverse done)
+
+        (VList [ VInt number, VInt count, value ]) :: rest ->
+            if number < next then
+                follow rules sheet next above rest done
+
+            else if number > next then
+                Missing number
+
+            else if count <= above || count > sheet.clock + 1000000 then
+                Impossible
+
+            else
+                case rules.msg.decode value of
+                    Ok msg ->
+                        follow rules sheet (next + 1) count rest ({ number = number, count = count, starter = not sheet.starter, msg = msg } :: done)
+
+                    Err _ ->
+                        Impossible
+
+        _ ->
+            Impossible
+
+
+inOrder : List (Move msg) -> List (Move msg) -> List (Move msg)
+inOrder one two =
+    case ( one, two ) of
+        ( [], _ ) ->
+            two
+
+        ( _, [] ) ->
+            one
+
+        ( a :: restA, b :: restB ) ->
+            if a.count < b.count || (a.count == b.count && a.starter) then
+                a :: inOrder restA two
+
+            else
+                b :: inOrder one restB
+
+
+{-| Make every change up to a count part of what is agreed. -}
+settle : Rules model msg -> Int -> Sheet model msg -> Sheet model msg
+settle rules count sheet =
+    let
+        ( final, open ) =
+            List.partition (\move -> move.count <= count) sheet.since
+    in
+    { sheet
+        | agreed = List.foldl (perform rules sheet.id) sheet.agreed final
+        , since = open
+        , upTo = max sheet.upTo count
+    }
+
+
+{-| The other has our changes up to a number. -}
+confirm : Int -> Sheet model msg -> Sheet model msg
+confirm theirGot sheet =
+    { sheet | unheard = List.filter (\move -> move.number > theirGot) sheet.unheard }
+
+
+{-| The other has told how far it is: what it has agreed, sent and got. -}
+hear : Rules model msg -> Int -> Int -> Int -> Bytes -> Sheet model msg -> ( Sheet model msg, List Value )
+hear rules upTo theirSent theirGot theirMark sheet =
+    if theirSent > sheet.got then
+        askAgain rules theirSent sheet
+
+    else if theirGot > sheet.sent || upTo > sheet.clock then
+        part sheet
+
+    else
+        let
+            next =
+                settle rules upTo (confirm theirGot sheet)
+        in
+        if next.upTo == upTo && mark rules next /= theirMark then
+            part next
+
+        else
+            ( next, [] )
+
+
+{-| Ask for the changes after the last one we got, as one with a later number is known
+to exist. An answer may be lost too, so we ask more than once, but each time only when
+twice as many are missing. Otherwise a long row of changes would bring as many answers.
+-}
+askAgain : Rules model msg -> Int -> Sheet model msg -> ( Sheet model msg, List Value )
+askAgain rules known sheet =
+    if sheet.asked > sheet.got && known - sheet.got < 2 * (sheet.asked - sheet.got) then
+        ( sheet, [] )
+
+    else
+        ( { sheet | asked = known }, [ again rules sheet ] )
+
+
+{-| Send what the other is missing, given the last number it got, and how far we are, as
+it may have missed that too.
+-}
+resend : Rules model msg -> Int -> Sheet model msg -> ( Sheet model msg, List Value )
+resend rules theirGot sheet =
+    let
+        missing =
+            (confirm theirGot sheet).unheard
+    in
+    if List.length missing /= sheet.sent - theirGot then
+        -- One of the nodes has gone back in time, or some changes are lost for good.
+        part sheet
+
+    else if List.isEmpty missing then
+        ( sheet, [ heard rules sheet ] )
+
+    else
+        ( sheet, [ moves rules sheet missing, heard rules sheet ] )
+
+
+
+-- MESSAGES
+-- A message is a list of these. Two nodes cannot go on answering each other for ever:
+-- Differ and Left are never answered, Hello never with a Hello, and Again is sent only
+-- when more is known to be missing than the last time. More is answered with a Hello, but
+-- sent only along with something that makes the next Hello ask for less.
+
+
+{-| Sent to a peer that is new to us, and to try again. It says which sheets we share,
+with what we sent, got and agreed of each, which ones we have offered, and which offers
+we hold. With that, both sides can mend whatever was lost.
+-}
+hello : Rules model msg -> Bytes -> Model model msg -> List Value
+hello rules id model =
+    let
+        ours =
+            List.filter (\sheet -> sheet.with == Shared id || sheet.with == Parted id) model.sheets
+
+        parted =
+            List.filter (\sheet -> sheet.with == Parted id) ours
+
+        waiting =
+            List.filter (\sheet -> sheet.with == Offered id) model.sheets
+
+        -- One made with another version has to come again.
+        held =
+            List.filter (\offer -> offer.from == id && offer.version == rules.version) model.offers
+    in
+    VVariant "Hello"
+        [ VInt rules.version
+        , VList (List.map (\sheet -> VList [ VBytes sheet.id, VInt sheet.sent, VInt sheet.got, VInt sheet.upTo ]) ours)
+        , VList (List.map (\sheet -> VBytes sheet.id) waiting)
+        , VList (List.map (\offer -> VBytes offer.id) held)
+        ]
+        :: List.map (\sheet -> differ sheet.id) parted
+
+
+{-| The offer of a sheet. It holds what was agreed when it was first offered, as the
+changes since then wait to be asked for.
+-}
+start : Rules model msg -> Sheet model msg -> Value
+start rules sheet =
+    VVariant "Start"
+        [ VBytes sheet.id
+        , VText sheet.title
+        , VInt rules.version
+        , VInt sheet.upTo
+        , VInt (sheet.sent - List.length sheet.unheard)
+        , rules.model.encode sheet.agreed
+        ]
+
+
+{-| Changes, and the last one we got, in case an answer that said so was lost. -}
+moves : Rules model msg -> Sheet model msg -> List (Move msg) -> Value
+moves rules sheet list =
+    VVariant "Moves"
+        [ VBytes sheet.id
+        , VInt rules.version
+        , VInt sheet.got
+        , VList (List.map (\move -> VList [ VInt move.number, VInt move.count, rules.msg.encode move.msg ]) list)
+        ]
+
+
+heard : Rules model msg -> Sheet model msg -> Value
+heard rules sheet =
+    VVariant "Heard" [ VBytes sheet.id, VInt rules.version, VInt sheet.upTo, VInt sheet.sent, VInt sheet.got, VBytes (mark rules sheet) ]
+
+
+again : Rules model msg -> Sheet model msg -> Value
+again rules sheet =
+    VVariant "Again" [ VBytes sheet.id, VInt rules.version, VInt sheet.got ]
+
+
+differ : Bytes -> Value
+differ id =
+    VVariant "Differ" [ VBytes id ]
+
+
+left : Bytes -> Value
+left id =
+    VVariant "Left" [ VBytes id ]
+
+
+receive : Rules model msg -> Context -> Peers.Peer -> Value -> ( Model model msg, List Value ) -> ( Model model msg, List Value )
+receive rules context peer value ( model, replies ) =
+    let
+        -- For a message about a sheet, which counts only if we share it with the sender.
+        about id f =
+            case List.head (List.filter (\sheet -> sheet.id == id && partner sheet == peer.id && sheet.with /= Alone) model.sheets) of
+                Just sheet ->
+                    f sheet
+
+                Nothing ->
+                    if List.any (\offer -> offer.id == id && offer.from == peer.id) model.offers then
+                        ( model, replies )
+
+                    else
+                        ( model, replies ++ [ left id ] )
+
+        changes id version f =
+            about id
+                (\sheet ->
+                    let
+                        ( next, more ) =
+                            sameVersion rules version f sheet
+                    in
+                    ( replace id next model, replies ++ more )
+                )
+    in
+    case value of
+        VVariant "Hello" [ VInt version, VList listed, VList waiting, VList held ] ->
+            greet rules context peer version (List.filterMap readListed listed) waiting held ( model, replies )
+
+        VVariant "More" [] ->
+            ( model, replies ++ hello rules peer.id model )
+
+        VVariant "Start" [ VBytes id, VText title, VInt version, VInt upTo, VInt sent, encoded ] ->
+            offered peer { from = peer.id, id = id, title = String.trim (String.left longestTitle title), version = version, upTo = upTo, sent = sent, model = encoded } ( model, replies )
+
+        VVariant "Moves" [ VBytes id, VInt version, VInt got, VList parts ] ->
+            changes id version (arrive rules got parts)
+
+        VVariant "Heard" [ VBytes id, VInt version, VInt upTo, VInt sent, VInt got, VBytes theirMark ] ->
+            changes id version (hear rules upTo sent got theirMark)
+
+        VVariant "Again" [ VBytes id, VInt version, VInt got ] ->
+            changes id version (resend rules got)
+
+        VVariant "Differ" [ VBytes id ] ->
+            if List.any (\sheet -> sheet.id == id && sheet.with == Shared peer.id) model.sheets then
+                about id (\sheet -> ( replace id (Tuple.first (part sheet)) model, replies ))
+
+            else
+                ( model, replies )
+
+        VVariant "Left" [ VBytes id ] ->
+            ( ended context peer id { model | offers = List.filter (\offer -> offer.id /= id || offer.from /= peer.id) model.offers }, replies )
+
+        _ ->
+            ( model, replies )
+
+
+{-| Take in a message about a sheet, unless it comes from other rules or the sheet is
+parted. Whoever sends one has joined. Someone with another version is told ours once, as
+nothing else would tell them why their changes are not answered.
+-}
+sameVersion : Rules model msg -> Int -> (Sheet model msg -> ( Sheet model msg, List Value )) -> Sheet model msg -> ( Sheet model msg, List Value )
+sameVersion rules version f sheet =
+    case sheet.with of
+        Parted _ ->
+            ( sheet, [ differ sheet.id ] )
+
+        _ ->
+            if version == rules.version then
+                f { sheet | with = Shared (partner sheet), theirs = Nothing }
+
+            else if sheet.theirs == Just version || not (isFair version) then
+                ( sheet, [] )
+
+            else
+                ( { sheet | with = Shared (partner sheet), theirs = Just version }, [ again rules sheet ] )
+
+
+{-| Whether a number could be a real version or count. A number may be so long that
+the screen could not show it.
+-}
+isFair : Int -> Bool
+isFair number =
+    number >= 0 && number < 1000000000000
+
+
+{-| The other side has left a sheet. Our copy stays. -}
+ended : Context -> Peers.Peer -> Bytes -> Model model msg -> Model model msg
+ended context peer id model =
+    case List.head (List.filter (\sheet -> sheet.id == id && partner sheet == peer.id) model.sheets) of
+        Just sheet ->
+            let
+                next =
+                    replace id (startAfresh context sheet) model
+            in
+            { next
+                | note =
+                    if sheet.with == Offered peer.id then
+                        peer.name ++ " did not want to share \"" ++ sheet.title ++ "\"."
+
+                    else
+                        peer.name ++ " no longer shares \"" ++ sheet.title ++ "\" with you. This copy is yours."
+            }
+
+        Nothing ->
+            model
+
+
+{-| What a Hello says about a sheet: how far the other side is. -}
+type alias Listed =
+    { sent : Int, got : Int, upTo : Int }
+
+
+readListed : Value -> Maybe ( Bytes, Listed )
+readListed value =
+    case value of
+        VList [ VBytes id, VInt sent, VInt got, VInt upTo ] ->
+            Just ( id, { sent = sent, got = got, upTo = upTo } )
+
+        _ ->
+            Nothing
+
+
+{-| Answer a Hello. Say which of the sheets listed we no longer have, and stop sharing
+those that are no longer listed.
+
+To mend a sheet or offer it again may take much of what one event can do, here or there.
+So we do that for one, and ask for another Hello if there are more.
+-}
+greet : Rules model msg -> Context -> Peers.Peer -> Int -> List ( Bytes, Listed ) -> List Value -> List Value -> ( Model model msg, List Value ) -> ( Model model msg, List Value )
+greet rules context peer version listed waiting held ( before, replies ) =
+    let
+        known =
+            Dict.fromList listed
+
+        ours model =
+            List.filter (\sheet -> sheet.with /= Alone && partner sheet == peer.id) model.sheets
+
+        note sheet ( model, more ) =
+            case ( Dict.get sheet.id known, sheet.with ) of
+                ( Just counts, _ ) ->
+                    let
+                        ( next, new ) =
+                            sameVersion rules version (\same -> ( confirm counts.got { same | asked = 0 }, [] )) sheet
+                    in
+                    ( replace sheet.id next model, more ++ new )
+
+                ( Nothing, Offered _ ) ->
+                    ( model, more )
+
+                ( Nothing, _ ) ->
+                    if List.member (VBytes sheet.id) waiting then
+                        -- They do not know yet that we have joined.
+                        ( model, more ++ [ again rules sheet ] )
+
+                    else
+                        ( ended context peer sheet.id model, more )
+
+        gone =
+            List.filter
+                (\id ->
+                    not (List.any (\sheet -> sheet.id == id) (ours before))
+                        && not (List.any (\offer -> offer.id == id && offer.from == peer.id) before.offers)
+                )
+                (List.take mostSheets (List.map Tuple.first listed))
+
+        ( after, answers ) =
+            List.foldl note ( before, replies ++ List.map left gone ) (ours before)
+
+        -- What to do for a sheet, if there is anything.
+        work sheet =
+            case ( Dict.get sheet.id known, sheet.with ) of
+                ( Just counts, Shared _ ) ->
+                    if version == rules.version && (counts.got /= sheet.sent || counts.sent /= sheet.got || counts.upTo < sheet.upTo) then
+                        Just (\_ -> mend rules counts sheet)
+
+                    else
+                        Nothing
+
+                ( Nothing, Offered _ ) ->
+                    if List.member (VBytes sheet.id) held then
+                        Nothing
+
+                    else
+                        Just (\_ -> ( sheet, [ start rules sheet ] ))
+
+                _ ->
+                    Nothing
+    in
+    case List.filterMap work (ours after) of
+        [] ->
+            ( after, answers )
+
+        first :: rest ->
+            let
+                ( next, sending ) =
+                    first ()
+            in
+            ( replace next.id next after
+            , answers
+                ++ sending
+                ++ (if List.isEmpty rest || version /= rules.version then
+                        []
+
+                    else
+                        [ VVariant "More" [] ]
+                   )
+            )
+
+
+{-| Send what the other is missing, and ask for what we are. -}
+mend : Rules model msg -> Listed -> Sheet model msg -> ( Sheet model msg, List Value )
+mend rules counts sheet =
+    let
+        ( next, sending ) =
+            resend rules counts.got sheet
+    in
+    if next.with == sheet.with && counts.sent > sheet.got then
+        askAgain rules counts.sent next |> Tuple.mapSecond (\asking -> sending ++ asking)
+
+    else
+        ( next, sending )
+
+
+{-| Someone offers a sheet. -}
+offered : Peers.Peer -> Offer -> ( Model model msg, List Value ) -> ( Model model msg, List Value )
+offered peer offer ( model, replies ) =
+    let
+        others =
+            List.filter (\other -> other.id /= offer.id || other.from /= peer.id) model.offers
+
+        isTaken =
+            List.any (\other -> other.id == offer.id) others || List.any (\sheet -> sheet.id == offer.id) model.sheets
+    in
+    if isTaken || offer.title == "" || not (List.all isFair [ offer.version, offer.upTo, offer.sent ]) || Bytes.length offer.id /= 16 then
+        ( model, replies )
+
+    else if List.length (List.filter (\other -> other.from == peer.id) others) >= mostOffers then
+        ( model, replies ++ [ left offer.id ] )
+
+    else
+        ( { model | offers = others ++ [ offer ] }, replies )
+
+
+{-| The network app says who our peers are. -}
+meet : Rules model msg -> List Peers.Peer -> Model model msg -> ( Model model msg, List Effect )
+meet rules people model =
+    let
+        isPeer id =
+            List.any (\peer -> peer.id == id) people
+
+        -- Whoever is made a peer again offers again.
+        next =
+            { model | linked = True, people = people, offers = List.filter (\offer -> isPeer offer.from) model.offers }
+
+        new =
+            List.filter (\peer -> not (List.any (\old -> old.id == peer.id) model.people)) people
+    in
+    if List.isEmpty new then
+        ( next, [] )
+
+    else if List.all (\sheet -> sheet.with == Alone) model.sheets then
+        -- One message for all, however many they are.
+        ( next, [ Peers.toAll (VList (hello rules Bytes.empty model)) ] )
+
+    else
+        ( next, List.concatMap (\peer -> send peer.id (hello rules peer.id model)) (List.take 10 new) )
+
+
+{-| Offer a sheet to a peer. -}
+share : Rules model msg -> Bytes -> Model model msg -> Sheet model msg -> ( Model model msg, List Effect )
+share rules id model sheet =
+    let
+        next =
+            { sheet | with = Offered id }
+
+        offer =
+            start rules next
+    in
+    if sheet.with /= Alone then
+        ( model, [] )
+
+    else if size offer > mostBytes then
+        ( { model | note = "This " ++ rules.thing ++ " is too long to share. Remove something first." }, [] )
+
+    else
+        ( replace sheet.id next model, send id [ offer ] )
+
+
+{-| Take up an offer that is no longer in the model. -}
+join : Rules model msg -> Offer -> Model model msg -> ( Model model msg, List Effect )
+join rules offer model =
+    case rules.model.decode offer.model of
+        Ok agreed ->
+            let
+                sheet =
+                    { id = offer.id
+                    , title = offer.title
+                    , with = Shared offer.from
+                    , starter = False
+                    , agreed = agreed
+                    , upTo = offer.upTo
+                    , since = []
+                    , now = agreed
+                    , clock = offer.upTo
+                    , sent = 0
+                    , got = offer.sent
+                    , unheard = []
+                    , asked = 0
+                    , theirs = Nothing
+                    }
+
+                -- Often the first one is still as it came. Two with one title confuse.
+                isUnused other =
+                    other.with == Alone && other.clock == 0 && other.title == offer.title
+            in
+            ( { model | sheets = List.filter (\other -> not (isUnused other)) model.sheets ++ [ sheet ], showing = sheet.id }, send offer.from [ again rules sheet ] )
+
+        Err _ ->
+            ( { model | note = "\"" ++ offer.title ++ "\" could not be read, so it was not added." }, send offer.from [ left offer.id ] )
+
+
+
+-- VIEW
+-- The parts of the page always stay in the same places, so that a click still lands on
+-- the right one when a message changes the page just before it.
+
+
+view : Rules model msg -> Model model msg -> Html (Msg msg)
+view rules model =
+    case shown model of
+        Just sheet ->
+            Html.div []
+                [ Html.h1 [] [ Html.text sheet.title ]
+                , Html.p [ Html.class "banner" ] [ Html.text model.note ]
+                , viewOffers rules model
+                , Html.map Inside (rules.view (\name -> Dict.get name model.fields) sheet.now)
+                , viewSharing rules model sheet
+                , viewSheets rules model
+                ]
+
+        Nothing ->
+            Html.div []
+                [ Html.h1 [] [ Html.text ("No " ++ rules.thing ++ " yet") ]
+                , Html.p [ Html.class "banner" ] [ Html.text model.note ]
+                , viewOffers rules model
+                , Html.none
+                , Html.none
+                , viewSheets rules model
+                ]
+
+
+button : String -> msg -> Html msg
+button words msg =
+    Html.button [ Html.onClick msg ] [ Html.text words ]
+
+
+viewOffers : Rules model msg -> Model model msg -> Html (Msg msg)
+viewOffers rules model =
+    let
+        each offer =
+            let
+                name =
+                    nameOf offer.from model
+            in
+            Html.li []
+                [ Html.strong [] [ Html.text offer.title ]
+                , Html.span [ Html.class "said" ]
+                    [ Html.text
+                        (if offer.version == rules.version then
+                            name ++ " would like to share this with you."
+
+                         else
+                            name ++ " would like to share this with you, but has " ++ versions rules offer.version ++ "."
+                        )
+                    ]
+                , Html.div [ Html.class "break" ]
+                    [ if offer.version == rules.version then
+                        button "Join" (JoinClicked offer.id)
+
+                      else
+                        button "Try again" (TryAgainClicked offer.from)
+                    , button "No thanks" (DeclineClicked offer.id)
+                    ]
+                ]
+    in
+    if List.isEmpty model.offers then
+        Html.none
+
+    else
+        Html.ul [] (List.map each model.offers)
+
+
+versions : Rules model msg -> Int -> String
+versions rules theirs =
+    "version " ++ String.fromInt theirs ++ " of this app and you have " ++ String.fromInt rules.version
+
+
+viewSharing : Rules model msg -> Model model msg -> Sheet model msg -> Html (Msg msg)
+viewSharing rules model sheet =
+    let
+        section rows words extra =
+            Html.section []
+                [ Html.h2 [] [ Html.text "Sharing" ]
+                , Html.ul [] rows
+                , Html.p [ Html.class "quiet" ] [ Html.text words ]
+                , extra
+                ]
+
+        row name words buttons =
+            Html.li []
+                [ Html.strong [] [ Html.text name ]
+                , Html.span [ Html.class "said" ] [ Html.text words ]
+                , Html.div [ Html.class "break" ] buttons
+                ]
+
+        theirs words buttons =
+            [ row (nameOf (partner sheet) model) words buttons ]
+
+        tryAgain =
+            button "Try again" (TryAgainClicked (partner sheet))
+    in
+    case sheet.with of
+        Alone ->
+            if not model.linked then
+                section [] "This is only on this node. To share it, install the network app and connect to someone there." (button "Look again" LookAgainClicked)
+
+            else if List.isEmpty model.people then
+                section [] "This is only on this node. You have no peers yet. Invite someone in the network app." (button "Look again" LookAgainClicked)
+
+            else
+                section
+                    (List.map (\peer -> row peer.name "" [ button "Share" (ShareClicked peer.id) ]) model.people)
+                    "This is only on this node. Share it, and you can both change it at any time, even while one of you is away."
+                    Html.none
+
+        Offered _ ->
+            section
+                (theirs "Offered, but not answered yet" [ button "Stop sharing" StopClicked ])
+                "You can go on in the meantime."
+                Html.none
+
+        Shared _ ->
+            case sheet.theirs of
+                Just version ->
+                    section
+                        (theirs
+                            (if version == rules.version then
+                                "Now you both have the same version of this app"
+
+                             else
+                                "Has " ++ versions rules version
+                            )
+                            [ button "Stop sharing" StopClicked, tryAgain ]
+                        )
+                        "Changes wait until you both have the same version. Then press \"Try again\"."
+                        Html.none
+
+                Nothing ->
+                    let
+                        waiting =
+                            List.length sheet.unheard
+
+                        agreed =
+                            "You agree on "
+                                ++ changesOf (sheet.sent + sheet.got - List.length sheet.since)
+                                ++ ", check code "
+                                ++ spoken (mark rules sheet)
+                    in
+                    section
+                        (if waiting == 0 then
+                            theirs agreed [ button "Stop sharing" StopClicked ]
+
+                         else
+                            theirs (agreed ++ ". " ++ changesOf waiting ++ " on the way") [ button "Stop sharing" StopClicked, tryAgain ]
+                        )
+                        ("When you both see the same code, you both have the same " ++ rules.thing ++ ". If you both change the same thing while apart, one of the two changes wins, and it is the same one on both sides.")
+                        Html.none
+
+        Parted _ ->
+            section
+                (theirs ("You no longer agree on this " ++ rules.thing) [ button "Keep mine and stop" StopClicked, button "Start again from my copy" StartAgainClicked ])
+                "Changes are not passed on any more. One of you can start again from their own copy."
+                Html.none
+
+
+changesOf : Int -> String
+changesOf count =
+    if count == 1 then
+        "1 change"
+
+    else
+        String.fromInt count ++ " changes"
+
+
+{-| The start of a mark, short enough to read out. -}
+spoken : Bytes -> String
+spoken bytes =
+    Bytes.toHex (Bytes.left 2 bytes) ++ " " ++ Bytes.toHex (Bytes.slice 2 4 bytes)
+
+
+viewSheets : Rules model msg -> Model model msg -> Html (Msg msg)
+viewSheets rules model =
+    let
+        current =
+            Maybe.withDefault Bytes.empty (Maybe.map .id (shown model))
+
+        each sheet =
+            Html.li []
+                [ Html.strong [] [ Html.text sheet.title ]
+                , Html.span [ Html.class "said" ]
+                    [ Html.text
+                        (case sheet.with of
+                            Alone ->
+                                "Only yours"
+
+                            Offered id ->
+                                "Offered to " ++ nameOf id model
+
+                            Shared id ->
+                                "Shared with " ++ nameOf id model
+
+                            Parted id ->
+                                "Was shared with " ++ nameOf id model
+                        )
+                    ]
+                , if sheet.id /= current then
+                    button "Open" (ShowClicked sheet.id)
+
+                  else if model.removing then
+                    Html.div [ Html.class "break" ] [ button "Really remove it" ReallyRemoveClicked, button "Keep it" (RemoveClicked False) ]
+
+                  else
+                    button "Remove" (RemoveClicked True)
+                ]
+    in
+    Html.section []
+        [ Html.h2 [] [ Html.text ("Your " ++ rules.thing ++ "s") ]
+        , Html.ul [] (List.map each model.sheets)
+        , Html.div [ Html.class "sign" ]
+            [ Html.input [ Html.placeholder ("Name of a new " ++ rules.thing), Html.value model.newTitle, Html.onInput TitleTyped ] []
+            , button "Make it" NewClicked
+            ]
+        ]
+
+
+
+-- CODECS
+
+
+modelCodec : Rules model msg -> Codec (Model model msg)
+modelCodec rules =
+    Codec.record Model
+        |> Codec.field "linked" .linked Codec.bool
+        |> Codec.field "people" .people (Codec.list peerCodec)
+        |> Codec.field "sheets" .sheets (Codec.list (sheetCodec rules))
+        |> Codec.field "showing" .showing Codec.bytes
+        |> Codec.field "fields" .fields (Codec.dict Codec.string Codec.string)
+        |> Codec.field "offers" .offers (Codec.list offerCodec)
+        |> Codec.field "newTitle" .newTitle Codec.string
+        |> Codec.field "removing" .removing Codec.bool
+        |> Codec.field "note" .note Codec.string
+        |> Codec.done
+
+
+peerCodec : Codec Peers.Peer
+peerCodec =
+    Codec.record Peers.Peer
+        |> Codec.field "id" .id Codec.bytes
+        |> Codec.field "name" .name Codec.string
+        |> Codec.done
+
+
+offerCodec : Codec Offer
+offerCodec =
+    Codec.record Offer
+        |> Codec.field "from" .from Codec.bytes
+        |> Codec.field "id" .id Codec.bytes
+        |> Codec.field "title" .title Codec.string
+        |> Codec.field "version" .version Codec.int
+        |> Codec.field "upTo" .upTo Codec.int
+        |> Codec.field "sent" .sent Codec.int
+        |> Codec.field "model" .model Codec.value
+        |> Codec.done
+
+
+{-| `now` is not saved but worked out again, so that it always fits the rules. -}
+sheetCodec : Rules model msg -> Codec (Sheet model msg)
+sheetCodec rules =
+    let
+        build id title with starter agreed upTo since clock sent got unheard asked theirs =
+            { id = id
+            , title = title
+            , with = with
+            , starter = starter
+            , agreed = agreed
+            , upTo = upTo
+            , since = since
+            , now = List.foldl (perform rules id) agreed since
+            , clock = clock
+            , sent = sent
+            , got = got
+            , unheard = unheard
+            , asked = asked
+            , theirs = theirs
+            }
+    in
+    Codec.record build
+        |> Codec.field "id" .id Codec.bytes
+        |> Codec.field "title" .title Codec.string
+        |> Codec.field "with" .with withCodec
+        |> Codec.field "starter" .starter Codec.bool
+        |> Codec.field "agreed" .agreed rules.model
+        |> Codec.field "upTo" .upTo Codec.int
+        |> Codec.field "since" .since (Codec.list (moveCodec rules))
+        |> Codec.field "clock" .clock Codec.int
+        |> Codec.field "sent" .sent Codec.int
+        |> Codec.field "got" .got Codec.int
+        |> Codec.field "unheard" .unheard (Codec.list (moveCodec rules))
+        |> Codec.field "asked" .asked Codec.int
+        |> Codec.field "theirs" .theirs (Codec.maybe Codec.int)
+        |> Codec.done
+
+
+moveCodec : Rules model msg -> Codec (Move msg)
+moveCodec rules =
+    Codec.record Move
+        |> Codec.field "number" .number Codec.int
+        |> Codec.field "count" .count Codec.int
+        |> Codec.field "starter" .starter Codec.bool
+        |> Codec.field "msg" .msg rules.msg
+        |> Codec.done
+
+
+withCodec : Codec With
+withCodec =
+    { encode =
+        \with ->
+            case with of
+                Alone ->
+                    VVariant "Alone" []
+
+                Offered id ->
+                    VVariant "Offered" [ VBytes id ]
+
+                Shared id ->
+                    VVariant "Shared" [ VBytes id ]
+
+                Parted id ->
+                    VVariant "Parted" [ VBytes id ]
+    , decode =
+        \value ->
+            case value of
+                VVariant "Alone" [] ->
+                    Ok Alone
+
+                VVariant "Offered" [ VBytes id ] ->
+                    Ok (Offered id)
+
+                VVariant "Shared" [ VBytes id ] ->
+                    Ok (Shared id)
+
+                VVariant "Parted" [ VBytes id ] ->
+                    Ok (Parted id)
+
+                _ ->
+                    Err "expected who a sheet is shared with"
+    }

@@ -58,7 +58,7 @@ func TestPeerPackets(t *testing.T) {
 
 func TestPacketLimits(t *testing.T) {
 	t.Parallel()
-	var l limiter
+	l := limiter{perSource: packetsPerSource, inAll: packetsInAll}
 	now := time.Unix(1000, 0)
 	count := func(addr func(i int) string, tries int) (n int) {
 		for i := range tries {

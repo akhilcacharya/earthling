@@ -34,10 +34,12 @@ type EventBody
     | PeerBytes String Bytes
     | ConsoleLine String
     | Commanded Int Command
+    | BuildDone Int (Result String (Box Package))
 
 
-{-| The numbers are ids. Those of timers and fetches are picked by the machine and
-come back with the reply; the others came with an event.
+{-| The numbers are ids. Those of timers, fetches and builds are picked by the machine
+and come back with the reply; the others came with an event. `Build` has the source of
+an app that someone gave.
 -}
 type Effect
     = SetTimer Int Time
@@ -49,3 +51,4 @@ type Effect
     | SendBytes String Bytes
     | Print String
     | CommandDone Int (Result String String)
+    | Build Int String

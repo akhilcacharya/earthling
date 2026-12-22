@@ -1,4 +1,4 @@
-module Http exposing (FetchError(..), Request, Response, get, html, json, notFound, text)
+module Http exposing (FetchError(..), Request, Response, formFields, get, html, json, notFound, page, redirect, text)
 
 {-| Web requests and responses. -}
 
@@ -46,3 +46,96 @@ json value =
 notFound : Response
 notFound =
     text 404 "There is nothing here."
+
+
+{-| A whole page for someone without a link to the node. It has a title and a body. -}
+page : Int -> String -> Html msg -> Response
+page status heading body =
+    { status = status
+    , headers = [ ( "Content-Type", "text/html; charset=utf-8" ) ]
+    , text =
+        String.concat
+            [ "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>"
+            , Html.toText (Html.text heading)
+            , "</title><style>"
+            , pageStyle
+            , "</style></head><body>"
+            , Html.toText body
+            , "</body></html>"
+            ]
+    }
+
+
+pageStyle : String
+pageStyle =
+    String.join " "
+        [ "body { max-width: 38rem; margin: 0 auto; padding: 2rem 1.25rem 4rem; background: #f4f6f1; color: #17251d; font: 1.05rem/1.55 system-ui, sans-serif; overflow-wrap: anywhere; }"
+        , "h1 { line-height: 1.15; } a { color: #1d6b43; }"
+        , "ul { list-style: none; padding: 0; } li { background: #fff; border: 1px solid #d5ddd2; border-radius: 8px; padding: 0.8rem 1rem; margin: 0.6rem 0; }"
+        , "form { display: flex; flex-wrap: wrap; gap: 0.5rem; margin: 0.5rem 0 0; }"
+        , "input { flex: 1 1 10rem; min-width: 0; font: inherit; padding: 0.45rem 0.7rem; border: 1px solid #9fb0a3; border-radius: 6px; background: #fff; color: inherit; }"
+        , "button { font: inherit; padding: 0.45rem 1rem; border: 1px solid #1d6b43; border-radius: 6px; background: #1d6b43; color: #fff; cursor: pointer; }"
+        , ":focus-visible { outline: 3px solid #e0a526; outline-offset: 2px; } small, .quiet { color: #55665b; } .banner { font-weight: 600; color: #8a2f1c; }"
+        ]
+
+
+{-| Send the browser to another page of ours, after a form was sent. -}
+redirect : String -> Response
+redirect path =
+    { status = 303, headers = [ ( "Location", path ) ], text = "" }
+
+
+{-| The fields of a form that a browser sent, in order. One that is not valid text is
+left out.
+-}
+formFields : Bytes -> List ( String, String )
+formFields body =
+    let
+        field part =
+            case String.split "=" part of
+                name :: rest ->
+                    Maybe.andThen (\key -> Maybe.map (Tuple.pair key) (unescape (String.join "=" rest))) (unescape name)
+
+                [] ->
+                    Nothing
+    in
+    case Bytes.toString body of
+        Just words ->
+            if words == "" then
+                []
+
+            else
+                List.filterMap field (String.split "&" words)
+
+        Nothing ->
+            []
+
+
+unescape : String -> Maybe String
+unescape words =
+    let
+        piece part =
+            Bytes.fromHex (String.left 2 part)
+                |> Maybe.andThen
+                    (\byte ->
+                        if Bytes.length byte == 1 then
+                            Just (byte ++ String.toBytes (String.dropLeft 2 part))
+
+                        else
+                            Nothing
+                    )
+    in
+    case String.split "%" (String.replace "+" " " words) of
+        first :: rest ->
+            let
+                pieces =
+                    List.filterMap piece rest
+            in
+            if List.length pieces == List.length rest then
+                Bytes.toString (Bytes.concat (String.toBytes first :: pieces))
+
+            else
+                Nothing
+
+        [] ->
+            Just ""

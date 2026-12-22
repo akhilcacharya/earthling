@@ -1,0 +1,705 @@
+module Potluck exposing (app)
+
+{-| Lists of things to bring. Friends fill them in from a plain web page and need
+nothing of their own. Install it as `potluck`, as its links use that name.
+-}
+
+
+type alias Party =
+    { id : Bytes, title : String, open : Bool, nextSlot : Int, slots : List Slot }
+
+
+type alias Slot =
+    { id : Int, what : String, taken : Maybe Claim }
+
+
+{-| `guest` is a number that only this guest's own address has. It is all that shows
+that a dish is theirs to let go.
+-}
+type alias Claim =
+    { who : String, guest : Bytes, at : Time }
+
+
+{-| The newest party comes first. `showing` is the one on the screen. `clickedAt` is
+when the owner last pressed a button.
+-}
+type alias Model =
+    { parties : List Party
+    , showing : Maybe Bytes
+    , titleTyped : String
+    , slotTyped : String
+    , deleting : Bool
+    , problem : String
+    , clickedAt : Time
+    }
+
+
+type Msg
+    = TitleTyped String
+    | MakeClicked
+    | SlotTyped String
+    | AddSlotClicked Bytes
+    | RemoveSlotClicked Bytes Int
+    | ClearClicked Bytes Int
+    | OpenOrCloseClicked Bytes
+    | ShowClicked Bytes
+    | BackClicked
+    | DeleteClicked
+    | KeepClicked
+    | ReallyDeleteClicked Bytes
+    | Asked Id Request
+
+
+app : App Model Msg
+app =
+    { init = { parties = [], showing = Nothing, titleTyped = "", slotTyped = "", deleting = False, problem = "", clickedAt = 0 }
+    , incoming = incoming
+    , update = update
+    , view = view
+    , codec = codec
+    }
+
+
+mostParties : Int
+mostParties =
+    50
+
+
+{-| This limit and the next three keep a guest's page within what one event may cost,
+even if every letter on it must be escaped.
+-}
+mostSlots : Int
+mostSlots =
+    30
+
+
+longestText : Int
+longestText =
+    60
+
+
+longestName : Int
+longestName =
+    40
+
+
+{-| In bytes. Ours have 79, and some sites add a few words of their own to a link. -}
+longestAddress : Int
+longestAddress =
+    500
+
+
+incoming : Incoming -> Maybe Msg
+incoming event =
+    case event of
+        Web id request ->
+            Just (Asked id request)
+
+        _ ->
+            Nothing
+
+
+update : Context -> Msg -> Model -> ( Model, List Effect )
+update context msg model =
+    let
+        cleared =
+            { model | problem = "", deleting = False }
+    in
+    case msg of
+        Asked id request ->
+            let
+                ( next, response ) =
+                    answer context request model
+            in
+            ( next, [ Respond id (keepSecret response) ] )
+
+        TitleTyped words ->
+            ( { cleared | titleTyped = String.left longestText words }, [] )
+
+        SlotTyped words ->
+            ( { cleared | slotTyped = String.left longestText words }, [] )
+
+        _ ->
+            if context.time > model.clickedAt && context.time < model.clickedAt + 500 then
+                -- The second click of a double click falls on whatever the first has put
+                -- there, such as a button that clears the next dish.
+                ( model, [] )
+
+            else
+                ( click context msg { cleared | clickedAt = context.time }, [] )
+
+
+{-| What the owner's buttons do. -}
+click : Context -> Msg -> Model -> Model
+click context msg model =
+    let
+        show showing =
+            { model | showing = showing, titleTyped = "", slotTyped = "" }
+    in
+    case msg of
+        MakeClicked ->
+            let
+                title =
+                    String.trim model.titleTyped
+
+                id =
+                    Bytes.left 16 context.random
+
+                made =
+                    show (Just id)
+            in
+            if title == "" then
+                { model | problem = "Write what the occasion is first." }
+
+            else if List.length model.parties >= mostParties then
+                { model | problem = "You have " ++ String.fromInt mostParties ++ " lists, which is the most there can be. Delete one first." }
+
+            else
+                { made | parties = { id = id, title = title, open = True, nextSlot = 1, slots = [] } :: model.parties }
+
+        AddSlotClicked id ->
+            addSlot id (String.trim model.slotTyped) model
+
+        RemoveSlotClicked id number ->
+            -- Only a free dish has this button, and a click on an old screen is dropped.
+            changeParty id (\party -> { party | slots = List.filter (\slot -> slot.id /= number) party.slots }) model
+
+        ClearClicked id number ->
+            changeParty id (setTaken number Nothing) model
+
+        OpenOrCloseClicked id ->
+            changeParty id (\party -> { party | open = not party.open }) model
+
+        ShowClicked id ->
+            show (Just id)
+
+        BackClicked ->
+            show Nothing
+
+        DeleteClicked ->
+            { model | deleting = True }
+
+        ReallyDeleteClicked id ->
+            { model | showing = Nothing, parties = List.filter (\party -> party.id /= id) model.parties }
+
+        _ ->
+            model
+
+
+addSlot : Bytes -> String -> Model -> Model
+addSlot id what model =
+    let
+        count =
+            Maybe.withDefault 0 (Maybe.map (\party -> List.length party.slots) (findParty id model))
+
+        add party =
+            { party
+                | nextSlot = party.nextSlot + 1
+                , slots = party.slots ++ [ { id = party.nextSlot, what = what, taken = Nothing } ]
+            }
+    in
+    if what == "" then
+        { model | problem = "Write what someone could bring first." }
+
+    else if count >= mostSlots then
+        { model | problem = "A list can have at most " ++ String.fromInt mostSlots ++ " dishes." }
+
+    else
+        changeParty id add { model | slotTyped = "" }
+
+
+findParty : Bytes -> Model -> Maybe Party
+findParty id model =
+    List.head (List.filter (\party -> party.id == id) model.parties)
+
+
+changeParty : Bytes -> (Party -> Party) -> Model -> Model
+changeParty id change model =
+    let
+        each party =
+            if party.id == id then
+                change party
+
+            else
+                party
+    in
+    { model | parties = List.map each model.parties }
+
+
+setTaken : Int -> Maybe Claim -> Party -> Party
+setTaken number taken party =
+    let
+        each slot =
+            if slot.id == number then
+                { slot | taken = taken }
+
+            else
+                slot
+    in
+    { party | slots = List.map each party.slots }
+
+
+
+-- GUESTS
+
+
+{-| The address of a list is a secret, so no one on the way may keep it or pass it on. -}
+keepSecret : Response -> Response
+keepSecret response =
+    { response | headers = ( "Cache-Control", "no-store" ) :: ( "Referrer-Policy", "no-referrer" ) :: response.headers }
+
+
+{-| Every address that is wrong gets this same answer, so it gives nothing away. -}
+noSuchList : Response
+noSuchList =
+    Http.page 404 "Potluck" (Html.p [] [ Html.text "There is no such list." ])
+
+
+wrongMethod : String -> Response
+wrongMethod allowed =
+    let
+        response =
+            Http.text 405 "This page cannot do that."
+    in
+    { response | headers = ( "Allow", allowed ) :: response.headers }
+
+
+{-| A guest who opens the list gets a new number, and it is in the address of all that
+they do from there. Nothing is saved until they take something.
+-}
+answer : Context -> Request -> Model -> ( Model, Response )
+answer context request model =
+    let
+        path _ =
+            Maybe.withDefault "" (List.head (String.split "?" request.url))
+
+        find words =
+            Maybe.andThen (\id -> findParty id model) (readSecret words)
+
+        isRead =
+            request.method == "GET" || request.method == "HEAD"
+    in
+    if Bytes.length (String.toBytes request.url) > longestAddress then
+        ( model, noSuchList )
+
+    else
+        case String.split "/" (path ()) of
+            [ "", "apps", "potluck", listWords ] ->
+                case find listWords of
+                    Just party ->
+                        if isRead then
+                            ( model, guestPage 200 "" "" (Bytes.left 16 context.random) party )
+
+                        else
+                            ( model, wrongMethod "GET, HEAD" )
+
+                    Nothing ->
+                        ( model, noSuchList )
+
+            [ "", "apps", "potluck", listWords, guestWords ] ->
+                case ( find listWords, readSecret guestWords ) of
+                    ( Just party, Just guest ) ->
+                        if isRead then
+                            ( model, guestPage 200 "" "" guest party )
+
+                        else if request.method == "POST" then
+                            receive context.time guest request.body party model
+
+                        else
+                            ( model, wrongMethod "GET, HEAD, POST" )
+
+                    _ ->
+                        ( model, noSuchList )
+
+            _ ->
+                ( model, noSuchList )
+
+
+readSecret : String -> Maybe Bytes
+readSecret words =
+    if String.length words == 32 then
+        Bytes.fromHex words
+
+    else
+        Nothing
+
+
+{-| A form that a guest sent. Sending it twice does no harm. -}
+receive : Time -> Bytes -> Bytes -> Party -> Model -> ( Model, Response )
+receive now guest body party model =
+    let
+        fields =
+            readForm body
+
+        read key =
+            Maybe.map Tuple.second (List.head (List.filter (\( name, _ ) -> name == key) fields))
+
+        who =
+            String.left longestName (String.trim (Maybe.withDefault "" (read "name")))
+
+        slotFor key =
+            Maybe.andThen (\number -> List.head (List.filter (\slot -> slot.id == number) party.slots)) (Maybe.andThen String.toInt (read key))
+
+        refuse status words =
+            ( model, guestPage status words who guest party )
+
+        back =
+            Http.redirect (guestPath guest party)
+
+        save slot taken =
+            ( changeParty party.id (setTaken slot.id taken) model, back )
+    in
+    if fields == [] then
+        refuse 400 "That did not come through. Please try again."
+
+    else if read "drop" /= Nothing then
+        case slotFor "drop" of
+            Just slot ->
+                if isHeldBy guest slot then
+                    save slot Nothing
+
+                else
+                    ( model, back )
+
+            Nothing ->
+                ( model, back )
+
+    else
+        case slotFor "take" of
+            Nothing ->
+                refuse 409 "That dish is no longer on the list."
+
+            Just slot ->
+                if isHeldBy guest slot then
+                    ( model, back )
+
+                else if not party.open then
+                    refuse 403 ""
+
+                else
+                    case slot.taken of
+                        Just claim ->
+                            refuse 409 (claim.who ++ " has just taken " ++ slot.what ++ ".")
+
+                        Nothing ->
+                            if who == "" then
+                                refuse 400 "Please write your name first."
+
+                            else
+                                save slot (Just { who = who, guest = guest, at = now })
+
+
+{-| Our forms have two fields and room for the longest name in any script. Reading more
+costs too much.
+-}
+readForm : Bytes -> List ( String, String )
+readForm body =
+    if Bytes.length body > 400 || List.length (String.split "&" (Maybe.withDefault "" (Bytes.toString body))) > 2 then
+        []
+
+    else
+        Http.formFields body
+
+
+isHeldBy : Bytes -> Slot -> Bool
+isHeldBy guest slot =
+    case slot.taken of
+        Just claim ->
+            claim.guest == guest
+
+        Nothing ->
+            False
+
+
+listPath : Party -> String
+listPath party =
+    "/apps/potluck/" ++ Bytes.toHex party.id
+
+
+guestPath : Bytes -> Party -> String
+guestPath guest party =
+    listPath party ++ "/" ++ Bytes.toHex guest
+
+
+{-| The page for one guest, with what went wrong, if anything, and the name they typed. -}
+guestPage : Int -> String -> String -> Bytes -> Party -> Response
+guestPage status problem typed guest party =
+    let
+        path =
+            guestPath guest party
+
+        mine =
+            List.filter (isHeldBy guest) party.slots
+
+        lastClaim =
+            List.last (List.sortBy .at (List.filterMap .taken mine))
+
+        name =
+            if typed == "" then
+                Maybe.withDefault "" (Maybe.map .who lastClaim)
+
+            else
+                typed
+
+        isFree slot =
+            slot.taken == Nothing
+
+        hint =
+            if not party.open then
+                Html.p [ Html.class "banner" ] [ Html.text "This list is closed." ]
+
+            else if party.slots == [] then
+                quietly "There is nothing on this list yet. Please look again later."
+
+            else if mine /= [] then
+                quietly ("Thank you. You are bringing " ++ String.fromInt (List.length mine) ++ " of these.")
+
+            else if List.any isFree party.slots then
+                quietly "Write your name next to what you will bring."
+
+            else
+                quietly "Everything on this list is taken."
+    in
+    Http.page status
+        party.title
+        (Html.div []
+            [ Html.h1 [] [ Html.text party.title ]
+            , if problem == "" then
+                Html.none
+
+              else
+                Html.p [ Html.class "banner" ] [ Html.text problem ]
+            , hint
+            , Html.ul [] (List.map (guestRow name path party.open guest) party.slots)
+            , if mine == [] then
+                Html.none
+
+              else
+                Html.p [ Html.class "quiet" ]
+                    [ Html.text "Keep this page's address if you may want to change your mind. It is only for you. To tell others, send them "
+                    , Html.a [ Html.href (listPath party) ] [ Html.text "the address of the list" ]
+                    , Html.text "."
+                    ]
+            ]
+        )
+
+
+quietly : String -> Html msg
+quietly words =
+    Html.p [ Html.class "quiet" ] [ Html.text words ]
+
+
+{-| Each dish has a form of its own. With one form for all, pressing Enter after
+writing a name would take whatever comes first. Dishes keep their places when they are
+taken, or the second click of a double click would take another.
+-}
+guestRow : String -> String -> Bool -> Bytes -> Slot -> Html msg
+guestRow name path isOpen guest slot =
+    let
+        what before =
+            Html.strong [] [ Html.text (before ++ slot.what) ]
+
+        form =
+            Html.form [ Html.attribute "method" "post", Html.attribute "action" path ]
+
+        submit key words =
+            Html.button [ Html.attribute "name" key, Html.value (String.fromInt slot.id) ] [ Html.text words ]
+
+        nameField =
+            Html.input
+                [ Html.attribute "name" "name"
+                , Html.placeholder "Your name"
+                , Html.value name
+                , Html.attribute "maxlength" (String.fromInt longestName)
+                , Html.attribute "required" ""
+                ]
+                []
+    in
+    Html.li []
+        (case slot.taken of
+            Just claim ->
+                if claim.guest == guest then
+                    [ what "You are bringing: ", form [ submit "drop" "Let it go" ] ]
+
+                else
+                    [ what "", Html.text (": " ++ claim.who) ]
+
+            Nothing ->
+                if isOpen then
+                    [ what "", form [ nameField, submit "take" "I will bring it" ] ]
+
+                else
+                    [ what "", Html.text ": nobody" ]
+        )
+
+
+
+-- THE OWNER'S SCREEN
+
+
+view : Model -> Html Msg
+view model =
+    case Maybe.andThen (\id -> findParty id model) model.showing of
+        Just party ->
+            viewParty model party
+
+        Nothing ->
+            viewAll model
+
+
+viewAll : Model -> Html Msg
+viewAll model =
+    Html.div []
+        [ Html.h1 [] [ Html.text "Potluck" ]
+        , quietly "Make a list of things to bring, and send your friends a link. They need nothing but a web browser."
+        , Html.p [ Html.class "banner" ] [ Html.text model.problem ]
+        , Html.section [ Html.class "sign" ]
+            [ Html.input [ Html.placeholder "What is the occasion?", Html.value model.titleTyped, Html.onInput TitleTyped ] []
+            , Html.button [ Html.class "main", Html.onClick MakeClicked ] [ Html.text "Make a list" ]
+            ]
+        , Html.ul [] (List.map viewTitle model.parties)
+        ]
+
+
+viewTitle : Party -> Html Msg
+viewTitle party =
+    Html.li []
+        [ Html.strong [] [ Html.text party.title ]
+        , Html.span [ Html.class "said" ]
+            [ Html.text
+                (if party.open then
+                    howFull party
+
+                 else
+                    howFull party ++ ", closed"
+                )
+            ]
+        , Html.button [ Html.onClick (ShowClicked party.id) ] [ Html.text "Open" ]
+        ]
+
+
+howFull : Party -> String
+howFull party =
+    let
+        taken =
+            List.filter (\slot -> slot.taken /= Nothing) party.slots
+    in
+    if party.slots == [] then
+        "nothing on it yet"
+
+    else
+        String.fromInt (List.length taken) ++ " of " ++ String.fromInt (List.length party.slots) ++ " taken"
+
+
+viewParty : Model -> Party -> Html Msg
+viewParty model party =
+    Html.div []
+        [ Html.h1 [] [ Html.text party.title ]
+        , Html.p [] [ Html.a [ Html.href (listPath party) ] [ Html.text "Link for guests (opens in a new tab)" ] ]
+        , quietly "Copy its address and send it. Anyone who has it can claim a dish. An address that starts with localhost or 127.0.0.1 works only on this computer."
+        , Html.p [ Html.class "banner" ] [ Html.text model.problem ]
+        , Html.section [ Html.class "sign" ]
+            [ Html.input [ Html.placeholder "Something to bring", Html.value model.slotTyped, Html.onInput SlotTyped ] []
+            , Html.button [ Html.class "main", Html.onClick (AddSlotClicked party.id) ] [ Html.text "Add a dish" ]
+            ]
+        , Html.p [ Html.class "count" ]
+            [ Html.text
+                (if party.open then
+                    howFull party
+
+                 else
+                    howFull party ++ ". The list is closed, so guests can take nothing more."
+                )
+            ]
+        , Html.ul [] (List.map (viewSlot party.id) party.slots)
+        , if model.deleting then
+            Html.section [ Html.class "sign" ]
+                [ Html.span [] [ Html.text "Delete the list and what guests wrote on it?" ]
+                , Html.button [ Html.onClick KeepClicked ] [ Html.text "Keep it" ]
+                , Html.button [ Html.onClick (ReallyDeleteClicked party.id) ] [ Html.text "Yes, delete it" ]
+                ]
+
+          else
+            Html.none
+
+        -- These stay as they are while that is asked. A click that is still on its way
+        -- goes to the same place in the new screen, which must never be "Yes".
+        , Html.section [ Html.class "sign" ]
+            [ Html.button [ Html.onClick (OpenOrCloseClicked party.id) ]
+                [ Html.text
+                    (if party.open then
+                        "Close the list"
+
+                     else
+                        "Open it again"
+                    )
+                ]
+            , Html.button [ Html.onClick DeleteClicked ] [ Html.text "Delete" ]
+            , Html.button [ Html.onClick BackClicked ] [ Html.text "Back" ]
+            ]
+        ]
+
+
+viewSlot : Bytes -> Slot -> Html Msg
+viewSlot id slot =
+    let
+        row who time msg label =
+            Html.li [ Html.class "entry" ]
+                [ Html.strong [] [ Html.text slot.what ]
+                , Html.span [ Html.class "said" ] [ Html.text who ]
+                , Html.small [] [ Html.text time ]
+                , Html.button [ Html.onClick msg ] [ Html.text label ]
+                ]
+    in
+    case slot.taken of
+        Just claim ->
+            row claim.who (String.left 16 (Time.toText claim.at) ++ " UTC") (ClearClicked id slot.id) "Clear"
+
+        Nothing ->
+            row "free" "" (RemoveSlotClicked id slot.id) "Remove"
+
+
+
+-- SAVING
+
+
+codec : Codec Model
+codec =
+    Codec.record Model
+        |> Codec.field "parties" .parties (Codec.list partyCodec)
+        |> Codec.field "showing" .showing (Codec.maybe Codec.bytes)
+        |> Codec.field "titleTyped" .titleTyped Codec.string
+        |> Codec.field "slotTyped" .slotTyped Codec.string
+        |> Codec.field "deleting" .deleting Codec.bool
+        |> Codec.field "problem" .problem Codec.string
+        |> Codec.field "clickedAt" .clickedAt Codec.int
+        |> Codec.done
+
+
+partyCodec : Codec Party
+partyCodec =
+    Codec.record Party
+        |> Codec.field "id" .id Codec.bytes
+        |> Codec.field "title" .title Codec.string
+        |> Codec.field "open" .open Codec.bool
+        |> Codec.field "nextSlot" .nextSlot Codec.int
+        |> Codec.field "slots" .slots (Codec.list slotCodec)
+        |> Codec.done
+
+
+slotCodec : Codec Slot
+slotCodec =
+    Codec.record Slot
+        |> Codec.field "id" .id Codec.int
+        |> Codec.field "what" .what Codec.string
+        |> Codec.field "taken" .taken (Codec.maybe claimCodec)
+        |> Codec.done
+
+
+claimCodec : Codec Claim
+claimCodec =
+    Codec.record Claim
+        |> Codec.field "who" .who Codec.string
+        |> Codec.field "guest" .guest Codec.bytes
+        |> Codec.field "at" .at Codec.int
+        |> Codec.done

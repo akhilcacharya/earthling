@@ -10,9 +10,11 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"runtime/metrics"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/akhilcacharya/earthling/compiler"
 	"github.com/akhilcacharya/earthling/core"
@@ -59,6 +61,29 @@ func main() {
 	}
 }
 
+// beCareful ends this process if it takes too much time or memory. A node that starts
+// a build has a limit on time too, but may be gone before the build is done. Ctrl-C in
+// the window of the node comes here too, but is for the node, which ends the build.
+func beCareful() {
+	signal.Ignore(os.Interrupt, syscall.SIGTERM)
+	const most = 1 << 30
+	debug.SetMemoryLimit(most / 2)
+	debug.SetMaxStack(most / 4)
+	giveUp := func(why string) {
+		fmt.Fprintln(os.Stderr, why)
+		os.Exit(1)
+	}
+	time.AfterFunc(20*time.Second, func() { giveUp("It took too long to build.") })
+	go func() {
+		held := []metrics.Sample{{Name: "/memory/classes/total:bytes"}}
+		for range time.Tick(10 * time.Millisecond) {
+			if metrics.Read(held); held[0].Value.Uint64() > most {
+				giveUp("It took too much memory to build.")
+			}
+		}
+	}()
+}
+
 var errUsage = errors.New("usage")
 
 type list []string
@@ -73,8 +98,10 @@ func run(command string, args []string) error {
 	var opt node.Options
 	var kernel, name string
 	var grants list
-	var console bool
+	var console, careful bool
 	switch command {
+	case "build":
+		flags.BoolVar(&careful, "careful", false, "give up if it takes much time or memory, as when the source is a stranger's")
 	case "init":
 		flags.StringVar(&kernel, "kernel", "", "boot package to use in place of the built-in kernel")
 	case "run":
@@ -200,6 +227,9 @@ func run(command string, args []string) error {
 	case "build":
 		if err := need(2, 2); err != nil {
 			return err
+		}
+		if careful {
+			beCareful()
 		}
 		p, err := node.BuildFile(rest[0])
 		if err != nil {

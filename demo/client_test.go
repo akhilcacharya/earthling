@@ -429,7 +429,7 @@ func (b *browser) signAll(texts []string) (acknowledged int, err error) {
 
 func wait(t *testing.T, limit time.Duration, what string, ok func() bool) {
 	t.Helper()
-	for start := time.Now(); !ok(); time.Sleep(20 * time.Millisecond) {
+	for start := time.Now(); !ok(); time.Sleep(50 * time.Millisecond) {
 		if time.Since(start) > limit {
 			t.Fatalf("gave up waiting for %s", what)
 		}

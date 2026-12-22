@@ -1,4 +1,4 @@
-module Value exposing (Value(..), field, fromBytes, toBytes)
+module Value exposing (Value(..), field, fromBytes, fromBytesWithin, toBytes)
 
 {-| Plain data, the shape everything takes when it crosses a boundary: saved
 state, messages between apps, messages between nodes and messages to the browser.
@@ -37,43 +37,56 @@ field name value =
             Nothing
 
 
-{-| A size as 4 bytes, then the bytes themselves. -}
-sized : Bytes -> List Bytes
-sized bytes =
-    [ Bytes.fromInt 4 (Bytes.length bytes), bytes ]
-
-
+{-| Each value starts with a byte for its kind and 4 bytes for a size. -}
 toBytes : Value -> Bytes
 toBytes value =
-    let
-        many tag values rest =
-            Bytes.fromInt 1 tag :: Bytes.fromInt 4 (List.length values) :: rest values
+    Bytes.concat (List.reverse (write value []))
 
-        go one =
-            case one of
-                VInt n ->
-                    if n < 0 then
-                        Bytes.fromInt 1 1 :: sized (Core.tobytes (-n))
 
-                    else
-                        Bytes.fromInt 1 0 :: sized (Core.tobytes n)
+{-| The start of a value. The extra bit in front keeps zeros from being left out. -}
+start : Int -> Int -> Bytes
+start kind size =
+    Core.slice (Core.tobytes (Core.shift (256 + kind) 32 + size)) 1 6
 
-                VBytes bytes ->
-                    Bytes.fromInt 1 2 :: sized bytes
 
-                VText text ->
-                    Bytes.fromInt 1 3 :: sized (String.toBytes text)
+{-| Put the pieces of a value in front of those before it, the last piece first. -}
+write : Value -> List Bytes -> List Bytes
+write value before =
+    case value of
+        VInt n ->
+            if n < 0 then
+                writeRaw 1 (Core.tobytes (-n)) before
 
-                VList values ->
-                    many 4 values (List.concatMap go)
+            else
+                writeRaw 0 (Core.tobytes n) before
 
-                VRecord fields ->
-                    many 5 fields (List.concatMap (\( name, v ) -> sized (String.toBytes name) ++ go v))
+        VBytes raw ->
+            writeRaw 2 raw before
 
-                VVariant name values ->
-                    (Bytes.fromInt 1 6 :: sized (String.toBytes name)) ++ many 4 values (List.concatMap go)
-    in
-    Bytes.concat (go value)
+        VText text ->
+            writeRaw 3 (String.toBytes text) before
+
+        VList values ->
+            List.foldl write (start 4 (List.length values) :: before) values
+
+        VRecord fields ->
+            List.foldl
+                (\( name, inner ) done -> write inner (writeName name done))
+                (start 5 (List.length fields) :: before)
+                fields
+
+        VVariant name values ->
+            List.foldl write (start 4 (List.length values) :: writeRaw 6 (String.toBytes name) before) values
+
+
+writeRaw : Int -> Bytes -> List Bytes -> List Bytes
+writeRaw kind raw before =
+    raw :: start kind (Core.length raw) :: before
+
+
+writeName : String -> List Bytes -> List Bytes
+writeName name before =
+    String.toBytes name :: Bytes.fromInt 4 (Core.length (String.toBytes name)) :: before
 
 
 {-| Read what toBytes wrote. The bytes may come from anywhere, so any that make no
@@ -81,92 +94,130 @@ sense give Nothing.
 -}
 fromBytes : Bytes -> Maybe Value
 fromBytes bytes =
-    let
-        size =
-            Bytes.length bytes
-
-        number i =
-            if i + 4 > size then
-                Nothing
-
-            else
-                Just (Bytes.toInt (Bytes.slice i (i + 4) bytes))
-
-        chunk i =
-            Maybe.andThen
-                (\n ->
-                    if i + 4 + n > size then
-                        Nothing
-
-                    else
-                        Just ( Bytes.slice (i + 4) (i + 4 + n) bytes, i + 4 + n )
-                )
-                (number i)
-
-        text i =
-            Maybe.andThen
-                (\( raw, next ) -> Maybe.map (\t -> ( t, next )) (Bytes.toString raw))
-                (chunk i)
-
-        repeat read n i done =
-            if n == 0 then
-                Just ( List.reverse done, i )
-
-            else
-                case read i of
-                    Just ( x, next ) ->
-                        repeat read (n - 1) next (x :: done)
-
-                    Nothing ->
-                        Nothing
-
-        many read i =
-            Maybe.andThen (\n -> repeat read n (i + 4) []) (number i)
-
-        named i =
-            Maybe.andThen
-                (\( name, next ) -> Maybe.map (\( v, after ) -> ( ( name, v ), after )) (go next))
-                (text i)
-
-        go i =
-            if i >= size then
-                Nothing
-
-            else
-                case Bytes.at i bytes of
-                    0 ->
-                        Maybe.map (Tuple.mapFirst (\raw -> VInt (Bytes.toInt raw))) (chunk (i + 1))
-
-                    1 ->
-                        Maybe.map (Tuple.mapFirst (\raw -> VInt (-(Bytes.toInt raw)))) (chunk (i + 1))
-
-                    2 ->
-                        Maybe.map (Tuple.mapFirst VBytes) (chunk (i + 1))
-
-                    3 ->
-                        Maybe.map (Tuple.mapFirst VText) (text (i + 1))
-
-                    4 ->
-                        Maybe.map (Tuple.mapFirst VList) (many go (i + 1))
-
-                    5 ->
-                        Maybe.map (Tuple.mapFirst VRecord) (many named (i + 1))
-
-                    6 ->
-                        Maybe.andThen
-                            (\( name, next ) -> Maybe.map (Tuple.mapFirst (VVariant name)) (many go (next + 1)))
-                            (text (i + 1))
-
-                    _ ->
-                        Nothing
-    in
-    case go 0 of
-        Just ( value, next ) ->
-            if next == size then
+    case readAt bytes (Core.length bytes) 0 of
+        Read value next ->
+            if next == Core.length bytes then
                 Just value
 
             else
                 Nothing
 
-        Nothing ->
+        Bad ->
             Nothing
+
+
+{-| The same, but Nothing also if it costs more than so much. For bytes from a
+stranger, who could choose the ones that are hardest to read.
+-}
+fromBytesWithin : Int -> Bytes -> Maybe Value
+fromBytesWithin budget bytes =
+    case Core.attempt budget (\_ -> fromBytes bytes) of
+        Ok result ->
+            result
+
+        Err _ ->
+            Nothing
+
+
+{-| A thing that was read, and the place after it. -}
+type Read a
+    = Read a Int
+    | Bad
+
+
+readAt : Bytes -> Int -> Int -> Read Value
+readAt bytes size i =
+    if i + 5 > size then
+        Bad
+
+    else
+        let
+            head =
+                Core.tonumber (Core.slice bytes i (i + 5))
+
+            kind =
+                Core.shift head -32
+
+            n =
+                Core.and head 4294967295
+
+            end =
+                i + 5 + n
+        in
+        if kind == 4 then
+            readMany bytes size n (i + 5) []
+
+        else if kind == 5 then
+            readFields bytes size n (i + 5) []
+
+        else if end > size then
+            Bad
+
+        else
+            case kind of
+                0 ->
+                    Read (VInt (Core.tonumber (Core.slice bytes (i + 5) end))) end
+
+                1 ->
+                    Read (VInt (-(Core.tonumber (Core.slice bytes (i + 5) end)))) end
+
+                2 ->
+                    Read (VBytes (Core.slice bytes (i + 5) end)) end
+
+                3 ->
+                    case Bytes.toString (Core.slice bytes (i + 5) end) of
+                        Just text ->
+                            Read (VText text) end
+
+                        Nothing ->
+                            Bad
+
+                6 ->
+                    case ( Bytes.toString (Core.slice bytes (i + 5) end), readAt bytes size end ) of
+                        ( Just name, Read (VList values) next ) ->
+                            Read (VVariant name values) next
+
+                        _ ->
+                            Bad
+
+                _ ->
+                    Bad
+
+
+readMany : Bytes -> Int -> Int -> Int -> List Value -> Read Value
+readMany bytes size left i done =
+    if left == 0 then
+        Read (VList (List.reverse done)) i
+
+    else
+        case readAt bytes size i of
+            Read value next ->
+                readMany bytes size (left - 1) next (value :: done)
+
+            Bad ->
+                Bad
+
+
+readFields : Bytes -> Int -> Int -> Int -> List ( String, Value ) -> Read Value
+readFields bytes size left i done =
+    if left == 0 then
+        Read (VRecord (List.reverse done)) i
+
+    else if i + 4 > size then
+        Bad
+
+    else
+        let
+            end =
+                i + 4 + Core.tonumber (Core.slice bytes i (i + 4))
+        in
+        if end > size then
+            Bad
+
+        else
+            case ( Bytes.toString (Core.slice bytes (i + 4) end), readAt bytes size end ) of
+                ( Just name, Read value next ) ->
+                    readFields bytes size (left - 1) next (( name, value ) :: done)
+
+                _ ->
+                    Bad

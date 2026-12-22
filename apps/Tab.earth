@@ -1,0 +1,1416 @@
+module Tab exposing (app)
+
+{-| Who owes whom, kept by the two of you. A line counts only when you have both said
+yes. It needs the grant `Talk network`.
+
+Lines are never changed or taken back, so the two sides can never pass each other on
+the way. A mistake is put right by another line the other way.
+
+Anything sent may be lost, if the other node has no such app yet or was put back to an
+older copy. So everything is safe to say twice, and a node can ask for it again.
+-}
+
+
+type alias Model =
+    { me : Maybe Bytes
+    , people : List Peers.Peer
+    , books : List Book
+    , amount : String
+    , what : String
+    , how : How
+    , ticked : List Bytes
+    , showing : Maybe Bytes
+    , newName : String
+    , note : String
+    }
+
+
+{-| The lines with one friend, by `mark`. Its id is the friend's, or one of our own if
+the friend has no node, and then it is `alone` and has the name typed here.
+
+`theirs` is how many agreed lines the friend has, if they are not the same as ours.
+-}
+type alias Book =
+    { id : Bytes, alone : Maybe String, lines : Dict Bytes Line, theirs : Maybe Int }
+
+
+{-| `mine` says that it waits for the friend's answer, not ours. With `pence` above 0
+the friend owes us, below 0 we owe the friend. `answer` is Nothing until there is one.
+-}
+type alias Line =
+    { id : Bytes, mine : Bool, pence : Int, what : String, at : Time, answer : Maybe Bool }
+
+
+type How
+    = Split
+    | TheyOwe
+    | IOwe
+
+
+{-| What the lines in a book come to, each with its mark and the newest first. `asked`
+wait for the friend, `asking` for us. `marks` is the sum of the marks of those agreed.
+-}
+type alias Tally =
+    { balance : Int
+    , marks : Int
+    , agreed : List ( Bytes, Line )
+    , refused : List ( Bytes, Line )
+    , asked : List ( Bytes, Line )
+    , asking : List ( Bytes, Line )
+    }
+
+
+{-| What two nodes say to each other, many at a time.
+
+  - `Propose` has a line as its sender sees it.
+  - `Answer` has the mark of a line.
+  - `Standing` has how many lines are agreed, their check, and how many are not
+    answered yet.
+  - `Hello` asks for everything that still waits for an answer.
+
+-}
+type Item
+    = Propose Line
+    | Answer Bytes Bool
+    | Standing Int Bytes Int
+    | Hello
+
+
+type Msg
+    = Begin
+    | News Peers.News
+    | AmountTyped String
+    | WhatTyped String
+    | HowPicked How
+    | TickClicked Bytes
+    | AddClicked
+    | AnswerClicked Bytes Bytes Bool
+    | AfterAllClicked Bytes Bytes
+    | SettleClicked Bytes
+    | ShowClicked Bytes
+    | BackClicked
+    | NewNameTyped String
+    | NewNameClicked
+    | SendAgreedClicked Bytes
+    | AskAgainClicked Bytes
+
+
+app : App Model Msg
+app =
+    { init =
+        { me = Nothing
+        , people = []
+        , books = []
+        , amount = ""
+        , what = ""
+        , how = Split
+        , ticked = []
+        , showing = Nothing
+        , newName = ""
+        , note = ""
+        }
+    , incoming = incoming
+    , update = update
+    , view = view
+    , codec = codec
+    }
+
+
+incoming : Incoming -> Maybe Msg
+incoming event =
+    case event of
+        Started ->
+            Just Begin
+
+        Told "network" value ->
+            Maybe.map News (Peers.read value)
+
+        _ ->
+            Nothing
+
+
+update : Context -> Msg -> Model -> ( Model, List Effect )
+update context msg model =
+    let
+        quiet =
+            { model | note = "" }
+    in
+    case msg of
+        Begin ->
+            ( model, [ Peers.ask ] )
+
+        News (Peers.Everyone own peers) ->
+            meet own peers model
+
+        News (Peers.From peer value) ->
+            hear context.time peer.id value model
+
+        AmountTyped typed ->
+            ( { model | amount = typed }, [] )
+
+        WhatTyped typed ->
+            ( { model | what = typed }, [] )
+
+        HowPicked how ->
+            ( { model | how = how }, [] )
+
+        TickClicked id ->
+            if List.member id model.ticked then
+                ( { quiet | ticked = List.filter (\other -> other /= id) model.ticked }, [] )
+
+            else
+                ( { quiet | ticked = model.ticked ++ [ id ] }, [] )
+
+        AddClicked ->
+            add context model
+
+        AnswerClicked id key yes ->
+            withBook id (answer key yes) quiet
+
+        AfterAllClicked id key ->
+            withBook id (afterAll key) quiet
+
+        SettleClicked id ->
+            withBook id (settle context) quiet
+
+        ShowClicked id ->
+            ( { quiet | showing = Just id }, [] )
+
+        BackClicked ->
+            ( { quiet | showing = Nothing }, [] )
+
+        NewNameTyped typed ->
+            ( { model | newName = typed }, [] )
+
+        NewNameClicked ->
+            ( keepFor (Bytes.left 16 context.random) (String.trim model.newName) model, [] )
+
+        SendAgreedClicked id ->
+            withBook id sendAgreed quiet
+
+        AskAgainClicked id ->
+            withBook id askAgain quiet
+
+
+withBook : Bytes -> (Book -> Model -> ( Model, List Effect )) -> Model -> ( Model, List Effect )
+withBook id change model =
+    case find id model of
+        Just book ->
+            change book model
+
+        Nothing ->
+            ( model, [] )
+
+
+find : Bytes -> Model -> Maybe Book
+find id model =
+    List.head (List.filter (\book -> book.id == id) model.books)
+
+
+putBook : Book -> Model -> Model
+putBook changed model =
+    { model
+        | books =
+            List.map
+                (\book ->
+                    if book.id == changed.id then
+                        changed
+
+                    else
+                        book
+                )
+                model.books
+    }
+
+
+
+-- PEERS
+
+
+{-| Everyone new gets the same `Hello`. It goes to all, as one event cannot send very
+many messages, and those who have heard it before only say how things stand.
+-}
+meet : Peers.Peer -> List Peers.Peer -> Model -> ( Model, List Effect )
+meet own peers model =
+    let
+        known =
+            List.map .id model.people
+
+        new =
+            List.filter (\peer -> not (List.member peer.id known)) peers
+
+        kept =
+            List.map .id model.books
+
+        started =
+            List.filterMap
+                (\peer ->
+                    if List.member peer.id kept then
+                        Nothing
+
+                    else
+                        Just { id = peer.id, alone = Nothing, lines = Dict.empty, theirs = Nothing }
+                )
+                new
+    in
+    ( { model | me = Just own.id, people = peers, books = model.books ++ started }
+    , if List.isEmpty new then
+        []
+
+      else
+        [ Peers.toAll (VList [ writeItem Hello ]) ]
+    )
+
+
+{-| A book, with what this node calls the friend. A line can be added while the friend
+is `here`: a peer, or someone without a node.
+-}
+type alias Named =
+    { book : Book, name : String, here : Bool }
+
+
+{-| All books at once, as looking up each name by itself would take long with many
+friends. Two with the same name are told apart by their ids.
+-}
+named : Model -> List Named
+named model =
+    let
+        peers =
+            Dict.fromList (List.map (\peer -> ( peer.id, peer.name )) model.people)
+
+        given book =
+            if book.alone == Nothing then
+                Dict.get book.id peers
+
+            else
+                book.alone
+
+        uses =
+            List.foldl (\name counts -> Dict.update name (\n -> Just (1 + Maybe.withDefault 0 n)) counts) Dict.empty (List.filterMap given model.books)
+
+        withId words book =
+            words ++ " (" ++ Bytes.toHex (Bytes.left 4 book.id) ++ ")"
+    in
+    List.map
+        (\book ->
+            case given book of
+                Just name ->
+                    { book = book
+                    , name =
+                        if Dict.get name uses == Just 1 then
+                            name
+
+                        else
+                            withId name book
+                    , here = True
+                    }
+
+                Nothing ->
+                    { book = book, name = withId "someone no longer here" book, here = False }
+        )
+        model.books
+
+
+nameOf : Model -> Bytes -> String
+nameOf model id =
+    String.concat (List.map .name (List.filter (\one -> one.book.id == id) (named model)))
+
+
+{-| Ends every message with how our side stands after it, so that the other node finds
+out if the two are not the same.
+-}
+say : Bytes -> Tally -> List Item -> Effect
+say id sums items =
+    Peers.to id (VList (List.map writeItem (items ++ [ Standing (List.length sums.agreed) (check sums) (waiting sums) ])))
+
+
+waiting : Tally -> Int
+waiting sums =
+    List.length sums.asked + List.length sums.asking
+
+
+propose : Tally -> List Item
+propose sums =
+    List.map (\( _, line ) -> Propose line) sums.asked
+
+
+{-| A message being read: the book so far, how many more questions we take, the answers
+to it with the newest first, what to tell the owner, and how the friend's side stands.
+-}
+type alias Reading =
+    { book : Book, room : Int, answers : List Item, news : String, helloed : Bool, standing : Maybe Item }
+
+
+hear : Time -> Bytes -> Value -> Model -> ( Model, List Effect )
+hear now id value model =
+    case ( model.me, List.filter (\one -> one.here && one.book.id == id) (named model), readItems now value ) of
+        ( Just own, { book, name } :: _, Just items ) ->
+            let
+                read =
+                    List.foldl (hearItem own)
+                        { book = book
+                        , room = mostWaiting - List.length (tally book).asking
+                        , answers = []
+                        , news = ""
+                        , helloed = False
+                        , standing = Nothing
+                        }
+                        items
+
+                sums =
+                    tally read.book
+
+                -- The two can be compared only while nothing is on its way.
+                theirs =
+                    case read.standing of
+                        Just (Standing count theirCheck 0) ->
+                            if waiting sums > 0 then
+                                book.theirs
+
+                            else if count == List.length sums.agreed && theirCheck == check sums then
+                                Nothing
+
+                            else
+                                Just count
+
+                        _ ->
+                            book.theirs
+
+                changed =
+                    read.book
+
+                next =
+                    putBook { changed | theirs = theirs } model
+
+                -- Say it when the two sides turn out to differ, or no longer do. The
+                -- other side then finds the same, and has nothing new to say.
+                isNews =
+                    (theirs == Nothing) /= (book.theirs == Nothing)
+            in
+            ( if read.news == "" then
+                next
+
+              else
+                { next | note = name ++ read.news }
+            , if read.helloed then
+                [ say id sums (List.reverse read.answers ++ propose sums) ]
+
+              else if isNews || not (List.isEmpty read.answers) then
+                [ say id sums (List.reverse read.answers) ]
+
+              else
+                []
+            )
+
+        ( _, [], _ ) ->
+            -- Someone we were not told of, as when the network app was not there yet
+            -- when we asked. Once we know them we ask for this message again.
+            ( model, [ Peers.ask ] )
+
+        _ ->
+            ( model, [] )
+
+
+hearItem : Bytes -> Item -> Reading -> Reading
+hearItem own item reading =
+    let
+        book =
+            reading.book
+
+        with key line =
+            { reading | book = setLine key line book }
+
+        hearAnswer key line yes =
+            let
+                before =
+                    with key { line | answer = Just yes }
+            in
+            { before
+                | news =
+                    if yes then
+                        " agreed to " ++ line.what ++ "."
+
+                    else
+                        " refused " ++ line.what ++ ", so it does not count."
+            }
+    in
+    case item of
+        Propose line ->
+            let
+                key =
+                    mark own book.id line
+
+                respond yes so =
+                    { so | answers = Answer key yes :: so.answers }
+
+                ask () =
+                    -- The rest stay as they are on the other side, and can come later.
+                    if reading.room > 0 then
+                        { reading | book = setLine key line book, room = reading.room - 1 }
+
+                    else
+                        reading
+            in
+            case Dict.get key book.lines of
+                Nothing ->
+                    ask ()
+
+                Just old ->
+                    case ( old.answer, old.mine ) of
+                        ( Just True, _ ) ->
+                            respond True reading
+
+                        ( Just False, False ) ->
+                            respond False reading
+
+                        ( Just False, True ) ->
+                            -- They said no, and now want it after all.
+                            ask ()
+
+                        ( Nothing, True ) ->
+                            -- They only send our own lines back once they said yes, or
+                            -- to say it now.
+                            respond True (hearAnswer key old True)
+
+                        ( Nothing, False ) ->
+                            reading
+
+        Answer key yes ->
+            case Dict.get key book.lines of
+                Nothing ->
+                    reading
+
+                Just line ->
+                    case ( line.answer, line.mine ) of
+                        ( Nothing, True ) ->
+                            hearAnswer key line yes
+
+                        ( Nothing, False ) ->
+                            reading
+
+                        ( Just before, _ ) ->
+                            if before == yes then
+                                reading
+
+                            else
+                                { reading | news = " changed an answer about " ++ line.what ++ ". Nothing was changed here." }
+
+        Standing _ _ _ ->
+            { reading | standing = Just item }
+
+        Hello ->
+            { reading | helloed = True }
+
+
+{-| Say again what waits for an answer there, and ask for the same back. -}
+askAgain : Book -> Model -> ( Model, List Effect )
+askAgain book model =
+    let
+        sums =
+            tally book
+
+        name =
+            nameOf model book.id
+    in
+    ( { model
+        | note =
+            if List.isEmpty sums.asked then
+                "Asked " ++ name ++ "'s node. If the two sides differ, it will say so here."
+
+            else
+                "Asked " ++ name ++ " again."
+      }
+    , [ say book.id sums (Hello :: propose sums) ]
+    )
+
+
+{-| Send the newest lines that both agreed to, whoever wrote them. The friend is asked
+only about those that are missing there.
+-}
+sendAgreed : Book -> Model -> ( Model, List Effect )
+sendAgreed book model =
+    let
+        sums =
+            tally book
+
+        fit room lines =
+            case lines of
+                [] ->
+                    []
+
+                ( _, line ) :: rest ->
+                    let
+                        left =
+                            room - 100 - Bytes.length (String.toBytes line.what)
+                    in
+                    if left < 0 then
+                        []
+
+                    else
+                        Propose line :: fit left rest
+    in
+    ( { model | note = "Sent. " ++ nameOf model book.id ++ " is asked about any that are missing there." }
+    , [ say book.id sums (fit mostSent sums.agreed) ]
+    )
+
+
+
+-- LINES
+
+
+{-| The most lines one friend may have waiting for our answer. -}
+mostWaiting : Int
+mostWaiting =
+    50
+
+
+{-| About the most bytes in one message. The network app takes 60,000. -}
+mostSent : Int
+mostSent =
+    40000
+
+
+mostPence : Int
+mostPence =
+    100000000
+
+
+{-| The two nodes get the same mark for a line, whoever wrote it, as it is about the
+one with the lower id. It covers everything in the line, so a line that differs in
+anything is another line. It starts with the time, so that lines sort by age.
+-}
+mark : Bytes -> Bytes -> Line -> Bytes
+mark own friend line =
+    let
+        ( low, high, owed ) =
+            if own < friend then
+                ( own, friend, line.pence )
+
+            else
+                ( friend, own, negate line.pence )
+    in
+    Bytes.fromInt 8 line.at
+        ++ Hash.sha256 (Value.toBytes (VList [ VText "tab 1", VBytes low, VBytes high, VBytes line.id, VInt owed, VText line.what, VInt line.at ]))
+
+
+tally : Book -> Tally
+tally book =
+    Dict.foldl
+        (\key line sums ->
+            case line.answer of
+                Just True ->
+                    { sums | balance = sums.balance + line.pence, marks = sums.marks + Bytes.toInt key, agreed = ( key, line ) :: sums.agreed }
+
+                Just False ->
+                    { sums | refused = ( key, line ) :: sums.refused }
+
+                Nothing ->
+                    if line.mine then
+                        { sums | asked = ( key, line ) :: sums.asked }
+
+                    else
+                        { sums | asking = ( key, line ) :: sums.asking }
+        )
+        { balance = 0, marks = 0, agreed = [], refused = [], asked = [], asking = [] }
+        book.lines
+
+
+{-| The same on both sides if they agree to the same lines. The marks are added up, as
+each side may have agreed to them in an order of its own.
+-}
+check : Tally -> Bytes
+check sums =
+    Bytes.fromInt 32 sums.marks
+
+
+setLine : Bytes -> Line -> Book -> Book
+setLine key line book =
+    { book | lines = Dict.insert key line book.lines }
+
+
+add : Context -> Model -> ( Model, List Effect )
+add context model =
+    let
+        chosen =
+            targets model (named model)
+
+        words =
+            String.trim model.what
+
+        refuse why =
+            ( { model | note = why }, [] )
+    in
+    case readMoney model.amount of
+        Nothing ->
+            if model.amount == "" && List.member model.note [ sentNote, addedNote ] then
+                -- The second half of a double click. The first half did the work.
+                ( model, [] )
+
+            else
+                refuse "Write the amount as 12 or 12.50, up to 1000000."
+
+        Just total ->
+            let
+                part =
+                    share model.how (List.length chosen) total
+            in
+            if words == "" then
+                refuse "Say what it was for."
+
+            else if String.length words > 100 then
+                refuse "Say what it was for in 100 characters or fewer."
+
+            else if List.isEmpty chosen then
+                refuse "Pick who it is with."
+
+            else if List.length chosen > 8 then
+                refuse "Pick 8 people or fewer at a time."
+
+            else if part == 0 then
+                refuse "That is too little to share between so many."
+
+            else
+                case List.filter (\one -> List.length (tally one.book).asked >= mostWaiting) chosen of
+                    full :: _ ->
+                        refuse (full.name ++ " has " ++ String.fromInt mostWaiting ++ " lines from you to answer first.")
+
+                    [] ->
+                        enter context part words (List.map .book chosen) { model | amount = "", what = "", ticked = [] }
+
+
+sentNote : String
+sentNote =
+    "Sent. It counts once they agree."
+
+
+addedNote : String
+addedNote =
+    "Added."
+
+
+{-| The books that a new line is for: the one on the screen, or those ticked. -}
+targets : Model -> List Named -> List Named
+targets model all =
+    let
+        wanted =
+            case model.showing of
+                Just id ->
+                    [ id ]
+
+                Nothing ->
+                    model.ticked
+    in
+    List.filter (\one -> one.here && List.member one.book.id wanted) all
+
+
+{-| What each of some friends owes us. Whatever cannot be shared evenly stays with us. -}
+share : How -> Int -> Int -> Int
+share how count total =
+    case how of
+        Split ->
+            total // (count + 1)
+
+        TheyOwe ->
+            total // max 1 count
+
+        IOwe ->
+            negate (total // max 1 count)
+
+
+{-| Write the same line in some books, and ask each friend. Without a node there is no
+one to ask.
+-}
+enter : Context -> Int -> String -> List Book -> Model -> ( Model, List Effect )
+enter context pence words chosen model =
+    let
+        write ( index, book ) ( before, effects ) =
+            let
+                line =
+                    { id = Bytes.left 16 (Hash.sha256 (context.random ++ Bytes.fromInt 4 index))
+                    , mine = True
+                    , pence = pence
+                    , what = words
+                    , at = context.time
+                    , answer = Maybe.map (\_ -> True) book.alone
+                    }
+
+                next =
+                    setLine (mark (Maybe.withDefault Bytes.empty model.me) book.id line) line book
+            in
+            ( putBook next before
+            , if book.alone == Nothing then
+                say book.id (tally next) [ Propose line ] :: effects
+
+              else
+                effects
+            )
+
+        ( written, sent ) =
+            List.foldl write ( model, [] ) (List.indexedMap Tuple.pair chosen)
+    in
+    ( { written
+        | note =
+            if List.isEmpty sent then
+                addedNote
+
+            else
+                sentNote
+      }
+    , sent
+    )
+
+
+settle : Context -> Book -> Model -> ( Model, List Effect )
+settle context book model =
+    let
+        sums =
+            tally book
+    in
+    if canSettle sums then
+        enter context (clamp (negate mostPence) mostPence (negate sums.balance)) "Settled up" [ book ] model
+
+    else
+        ( model, [] )
+
+
+canSettle : Tally -> Bool
+canSettle sums =
+    sums.balance /= 0 && waiting sums == 0
+
+
+answer : Bytes -> Bool -> Book -> Model -> ( Model, List Effect )
+answer key yes book model =
+    case Dict.get key book.lines of
+        Just line ->
+            if line.answer == Nothing && not line.mine then
+                let
+                    next =
+                        setLine key { line | answer = Just yes } book
+                in
+                ( putBook next model, [ say book.id (tally next) [ Answer key yes ] ] )
+
+            else
+                ( model, [] )
+
+        Nothing ->
+            ( model, [] )
+
+
+{-| Go back on refusing a line. The friend may have given it up by now, so it becomes a
+question of ours. If it still counts there, the friend's node says yes by itself.
+-}
+afterAll : Bytes -> Book -> Model -> ( Model, List Effect )
+afterAll key book model =
+    case Dict.get key book.lines of
+        Just line ->
+            if line.answer == Just False && not line.mine then
+                let
+                    asked =
+                        { line | mine = True, answer = Nothing }
+
+                    next =
+                        setLine key asked book
+                in
+                ( putBook next { model | note = sentNote }, [ say book.id (tally next) [ Propose asked ] ] )
+
+            else
+                ( model, [] )
+
+        Nothing ->
+            ( model, [] )
+
+
+keepFor : Bytes -> String -> Model -> Model
+keepFor id name model =
+    if name == "" && String.startsWith "You now keep" model.note then
+        -- The second half of a double click.
+        model
+
+    else if name == "" || String.length name > 40 then
+        { model | note = "Write a name of up to 40 characters." }
+
+    else if List.any (\book -> book.alone == Just name) model.books then
+        { model | note = "You already keep a tab for " ++ name ++ "." }
+
+    else
+        { model
+            | books = model.books ++ [ { id = id, alone = Just name, lines = Dict.empty, theirs = Nothing } ]
+            , newName = ""
+            , note = "You now keep a tab for " ++ name ++ "."
+        }
+
+
+
+-- MONEY
+
+
+{-| 12, 12.5 or 12.50, from 0.01 up, as a whole number of the smallest coin. -}
+readMoney : String -> Maybe Int
+readMoney typed =
+    let
+        whole digits =
+            -- `toInt` takes a minus sign, also in front of what comes after the dot.
+            if String.contains "-" digits then
+                Nothing
+
+            else
+                String.toInt digits
+
+        coins large small =
+            Maybe.andThen (\n -> Maybe.map (\more -> n * 100 + more) (whole small)) (whole large)
+
+        amount =
+            -- The screen reads this each time, so it must not take long.
+            if Bytes.length (String.toBytes typed) > 40 then
+                Nothing
+
+            else
+                case String.split "." (String.trim typed) of
+                    [ large ] ->
+                        coins large "0"
+
+                    [ large, small ] ->
+                        if String.length small == 1 then
+                            coins large (small ++ "0")
+
+                        else if String.length small == 2 then
+                            coins large small
+
+                        else
+                            Nothing
+
+                    _ ->
+                        Nothing
+    in
+    case amount of
+        Just n ->
+            if n >= 1 && n <= mostPence then
+                amount
+
+            else
+                Nothing
+
+        Nothing ->
+            Nothing
+
+
+{-| Without a sign, as the words around it say who owes. -}
+money : Int -> String
+money pence =
+    String.fromInt (abs pence // 100) ++ "." ++ String.padLeft 2 '0' (String.fromInt (modBy 100 (abs pence)))
+
+
+owing : String -> Int -> String
+owing name pence =
+    if pence > 0 then
+        name ++ " owes you " ++ money pence
+
+    else if pence < 0 then
+        "You owe " ++ name ++ " " ++ money pence
+
+    else
+        "Even"
+
+
+
+-- MESSAGES
+
+
+writeItem : Item -> Value
+writeItem item =
+    case item of
+        Propose line ->
+            VVariant "Propose" [ VBytes line.id, VInt line.pence, VText line.what, VInt line.at ]
+
+        Answer key yes ->
+            VVariant "Answer" [ VBytes key, Codec.bool.encode yes ]
+
+        Standing count sum unanswered ->
+            VVariant "Standing" [ VInt count, VBytes sum, VInt unanswered ]
+
+        Hello ->
+            VVariant "Hello" []
+
+
+{-| All of a message, or nothing if any of it makes no sense. -}
+readItems : Time -> Value -> Maybe (List Item)
+readItems now value =
+    case value of
+        VList values ->
+            if List.length values > 500 then
+                Nothing
+
+            else
+                Result.toMaybe (Result.combine (List.map (\one -> Result.fromMaybe "" (readItem now one)) values))
+
+        _ ->
+            Nothing
+
+
+{-| A line comes in as ours to answer, with what is owed turned round. -}
+readItem : Time -> Value -> Maybe Item
+readItem now value =
+    case value of
+        VVariant "Propose" [ VBytes id, VInt pence, VText what, VInt at ] ->
+            if Bytes.length id == 16 && pence /= 0 && abs pence <= mostPence && what /= "" && what == String.trim what && String.length what <= 100 && at >= 0 && at <= now + 86400000 then
+                Just (Propose { id = id, mine = False, pence = negate pence, what = what, at = at, answer = Nothing })
+
+            else
+                Nothing
+
+        VVariant "Answer" [ VBytes key, yes ] ->
+            Maybe.map (Answer key) (Result.toMaybe (Codec.bool.decode yes))
+
+        VVariant "Standing" [ VInt count, VBytes sum, VInt unanswered ] ->
+            -- The screen shows the count, and a huge one would be too much for it.
+            if count >= 0 && count < 1000000 && unanswered >= 0 then
+                Just (Standing count sum unanswered)
+
+            else
+                Nothing
+
+        VVariant "Hello" [] ->
+            Just Hello
+
+        _ ->
+            Nothing
+
+
+
+-- SCREEN
+
+
+view : Model -> Html Msg
+view model =
+    let
+        all =
+            named model
+    in
+    Html.div []
+        ([ Html.h1 [] [ Html.text "Tab" ]
+         , Html.p [ Html.class "banner" ] [ Html.text model.note ]
+         ]
+            ++ (case List.filter (\one -> Just one.book.id == model.showing) all of
+                    one :: _ ->
+                        viewBook model one
+
+                    [] ->
+                        viewAll model all
+               )
+        )
+
+
+viewAll : Model -> List Named -> List (Html Msg)
+viewAll model all =
+    let
+        summed =
+            List.map (\one -> ( one, tally one.book )) all
+
+        asking ( one, sums ) =
+            if one.here then
+                List.map (\marked -> ( one, sums, marked )) (List.reverse sums.asking)
+
+            else
+                []
+
+        -- A friend who left without a line has nothing to show.
+        shown =
+            List.filter (\( one, _ ) -> one.here || not (Dict.isEmpty one.book.lines)) summed
+    in
+    [ viewList "Waiting for you" (List.map (\( one, sums, marked ) -> viewAsking one sums marked) (List.take 20 (List.concatMap asking summed)))
+    , if List.any .here all then
+        viewForm model all
+
+      else
+        Html.none
+    , viewList "Your tabs" (List.map (\( one, sums ) -> viewRow one sums) shown)
+    , if List.isEmpty model.people then
+        Html.div []
+            [ Html.h2 [] [ Html.text "You have no peers yet" ]
+            , Html.p [ Html.class "quiet" ] [ Html.text "Connect to a friend's node in the network app. If no tab with them appears here then, look again." ]
+            , Html.button [ Html.onClick Begin ] [ Html.text "Look again" ]
+            ]
+
+      else
+        Html.none
+    , Html.h2 [] [ Html.text "Someone without a node" ]
+    , Html.section [ Html.class "sign" ]
+        [ Html.input [ Html.placeholder "Their name", Html.value model.newName, Html.onInput NewNameTyped ] []
+        , Html.button [ Html.onClick NewNameClicked ] [ Html.text "Keep a tab for them" ]
+        ]
+    , viewFoot
+    ]
+
+
+viewList : String -> List (Html Msg) -> Html Msg
+viewList heading rows =
+    if List.isEmpty rows then
+        Html.none
+
+    else
+        Html.div [] [ Html.h2 [] [ Html.text heading ], Html.ul [] rows ]
+
+
+viewFoot : Html Msg
+viewFoot =
+    Html.p [ Html.class "quiet" ] [ Html.text "This moves no money. Lines are never changed, so put a mistake right with another line the other way." ]
+
+
+viewForm : Model -> List Named -> Html Msg
+viewForm model all =
+    let
+        pick how label =
+            viewPick (model.how == how) (HowPicked how) label
+    in
+    Html.div []
+        [ Html.h2 [] [ Html.text "Add a line" ]
+        , Html.section [ Html.class "sign" ]
+            [ Html.input [ Html.placeholder "Amount, such as 12.50", Html.value model.amount, Html.onInput AmountTyped ] []
+            , Html.input [ Html.placeholder "What for", Html.value model.what, Html.onInput WhatTyped ] []
+            ]
+        , if model.showing == Nothing then
+            Html.section [ Html.class "sign" ]
+                [ Html.div [ Html.class "break" ]
+                    (Html.span [] [ Html.text "With" ]
+                        :: List.map (\one -> viewPick (List.member one.book.id model.ticked) (TickClicked one.book.id) one.name) (List.filter .here all)
+                    )
+                ]
+
+          else
+            Html.none
+        , Html.section [ Html.class "break" ]
+            [ pick Split "Split evenly"
+            , pick TheyOwe "They owe it all"
+            , pick IOwe "I owe it all"
+            ]
+        , Html.section [ Html.class "sign" ]
+            [ Html.div [ Html.class "break" ]
+                [ Html.button [ Html.class "main", Html.onClick AddClicked ] [ Html.text "Add" ]
+                , Html.span [] [ Html.text (preview model (List.map .name (targets model all))) ]
+                ]
+            ]
+        ]
+
+
+viewPick : Bool -> Msg -> String -> Html Msg
+viewPick isPicked msg label =
+    Html.button
+        [ Html.class
+            (if isPicked then
+                "main"
+
+             else
+                ""
+            )
+        , Html.onClick msg
+        ]
+        [ Html.text label ]
+
+
+{-| What the form would say, so that nobody is asked for the wrong thing. -}
+preview : Model -> List String -> String
+preview model names =
+    let
+        count =
+            List.length names
+
+        together =
+            case List.reverse names of
+                last :: (_ :: _) ->
+                    String.join ", " (List.take (count - 1) names) ++ " and " ++ last
+
+                _ ->
+                    String.concat names
+
+        part =
+            share model.how count (Maybe.withDefault 0 (readMoney model.amount))
+    in
+    if count == 0 || part == 0 then
+        ""
+
+    else if count == 1 then
+        owing together part ++ "."
+
+    else if part > 0 then
+        together ++ " each owe you " ++ money part ++ "."
+
+    else
+        "You owe " ++ together ++ " " ++ money part ++ " each."
+
+
+viewRow : Named -> Tally -> Html Msg
+viewRow { book, name } sums =
+    let
+        pending lines who =
+            if List.isEmpty lines then
+                ""
+
+            else
+                ". " ++ String.fromInt (List.length lines) ++ " waiting for " ++ who
+
+        mismatch =
+            if book.theirs /= Nothing && waiting sums == 0 then
+                ". The two sides do not match"
+
+            else
+                ""
+    in
+    Html.li []
+        [ Html.strong [] [ Html.text name ]
+        , Html.span [ Html.class "said" ]
+            [ Html.text (owing name sums.balance ++ pending sums.asking "you" ++ pending sums.asked name ++ mismatch) ]
+        , Html.button [ Html.onClick (ShowClicked book.id) ] [ Html.text "Open" ]
+        ]
+
+
+viewBook : Model -> Named -> List (Html Msg)
+viewBook model one =
+    let
+        { book, name, here } =
+            one
+
+        sums =
+            tally book
+
+        older =
+            List.length sums.agreed - 30
+
+        plain =
+            List.map (viewLine name [] [])
+
+        showIf wanted html =
+            if wanted then
+                html
+
+            else
+                Html.none
+    in
+    [ Html.button [ Html.onClick BackClicked ] [ Html.text "All tabs" ]
+    , Html.h2 [] [ Html.text name ]
+    , Html.p [] [ Html.strong [] [ Html.text (owing name sums.balance) ] ]
+    , showIf (here && canSettle sums) (Html.p [] [ Html.button [ Html.onClick (SettleClicked book.id) ] [ Html.text "Settle up" ] ])
+    , showIf (not here) (Html.p [ Html.class "quiet" ] [ Html.text "Your nodes are no longer connected, so this tab can only be read." ])
+    , viewList "Waiting for you"
+        (if here then
+            List.map (viewAsking one sums) (List.reverse sums.asking)
+
+         else
+            plain (List.reverse sums.asking)
+        )
+    , viewList ("Waiting for " ++ name) (plain (List.reverse sums.asked))
+    , showIf (here && not (List.isEmpty sums.asked)) (Html.p [] [ Html.button [ Html.onClick (AskAgainClicked book.id) ] [ Html.text "Ask again" ] ])
+    , showIf here (viewForm model [ one ])
+    , viewList
+        (if book.alone == Nothing then
+            "Both agree"
+
+         else
+            "Lines"
+        )
+        (plain (List.take 30 sums.agreed))
+    , showIf (older > 0) (Html.p [ Html.class "quiet" ] [ Html.text ("And " ++ String.fromInt older ++ " older.") ])
+    , viewList "Refused" (List.map (viewRefused one) (List.take 10 sums.refused))
+    , if book.alone /= Nothing then
+        Html.p [ Html.class "quiet" ] [ Html.text "Only you keep this one." ]
+
+      else
+        showIf (here && waiting sums == 0 && (book.theirs /= Nothing || not (Dict.isEmpty book.lines))) (viewCheck name book sums)
+    , viewFoot
+    ]
+
+
+{-| A line that waits for us, with the buttons to answer it. -}
+viewAsking : Named -> Tally -> ( Bytes, Line ) -> Html Msg
+viewAsking { book, name } sums ( key, line ) =
+    Html.li [ rowKey key ]
+        [ Html.strong [] [ Html.text line.what ]
+        , Html.span [ Html.class "said" ]
+            [ Html.text
+                (name
+                    ++ (if line.pence < 0 then
+                            " says you owe "
+
+                        else
+                            " says you are owed "
+                       )
+                    ++ money line.pence
+                    ++ (if sums.balance + line.pence == 0 then
+                            ", which makes you even"
+
+                        else
+                            ""
+                       )
+                )
+            ]
+        , Html.div [ Html.class "break" ]
+            [ Html.button [ Html.class "main", Html.onClick (AnswerClicked book.id key True) ] [ Html.text "Agree" ]
+            , Html.button [ Html.onClick (AnswerClicked book.id key False) ] [ Html.text "Refuse" ]
+            ]
+        , viewDay line
+        ]
+
+
+{-| Lines may read the same. This lets the page tell them apart, so that the second half
+of a double click never lands on the next one.
+-}
+rowKey : Bytes -> Html.Attribute Msg
+rowKey key =
+    Html.attribute "data-line" (Bytes.toHex key)
+
+
+{-| A line can still be agreed to by the one who refused it. -}
+viewRefused : Named -> ( Bytes, Line ) -> Html Msg
+viewRefused { book, name, here } ( key, line ) =
+    viewLine name
+        [ Html.class "quiet", rowKey key ]
+        (if here && not line.mine then
+            [ Html.button [ Html.onClick (AfterAllClicked book.id key) ] [ Html.text "Agree after all" ] ]
+
+         else
+            []
+        )
+        ( key, line )
+
+
+viewLine : String -> List (Html.Attribute Msg) -> List (Html Msg) -> ( Bytes, Line ) -> Html Msg
+viewLine name attributes buttons ( _, line ) =
+    Html.li attributes
+        ([ Html.strong [] [ Html.text line.what ]
+         , Html.span [ Html.class "said" ] [ Html.text (owing name line.pence) ]
+         ]
+            ++ buttons
+            ++ [ viewDay line ]
+        )
+
+
+viewDay : Line -> Html Msg
+viewDay line =
+    Html.small [] [ Html.text (String.left 10 (Time.toText line.at)) ]
+
+
+viewCheck : String -> Book -> Tally -> Html Msg
+viewCheck name book sums =
+    let
+        digits =
+            Bytes.toHex (Bytes.left 4 (check sums))
+
+        ours =
+            List.length sums.agreed
+
+        count n =
+            String.fromInt n
+                ++ (if n == 1 then
+                        " agreed line"
+
+                    else
+                        " agreed lines"
+                   )
+
+        again label =
+            Html.button [ Html.onClick (AskAgainClicked book.id) ] [ Html.text label ]
+    in
+    case book.theirs of
+        Nothing ->
+            Html.section [ Html.class "sign" ]
+                [ Html.div [ Html.class "break" ]
+                    [ Html.span [] [ Html.text ("Check: " ++ String.left 4 digits ++ " " ++ String.dropLeft 4 digits ++ ". " ++ name ++ "'s screen should show the same.") ]
+                    , again "Compare"
+                    ]
+                ]
+
+        Just theirs ->
+            Html.div []
+                [ Html.h2 [] [ Html.text "The two sides do not match" ]
+                , Html.p []
+                    [ Html.text
+                        (if theirs == ours then
+                            "You and " ++ name ++ " each have " ++ count theirs ++ ", but not the same ones."
+
+                         else
+                            "You have " ++ count ours ++ ", " ++ name ++ " has " ++ String.fromInt theirs ++ "."
+                        )
+                    , Html.text " Each of you can send the other what is missing there."
+                    ]
+                , Html.section [ Html.class "break" ]
+                    [ Html.button [ Html.class "main", Html.onClick (SendAgreedClicked book.id) ] [ Html.text ("Send " ++ name ++ " my agreed lines") ]
+                    , again "Compare again"
+                    ]
+                ]
+
+
+
+-- CODECS
+
+
+codec : Codec Model
+codec =
+    Codec.record Model
+        |> Codec.field "me" .me (Codec.maybe Codec.bytes)
+        |> Codec.field "people" .people (Codec.list peerCodec)
+        |> Codec.field "books" .books (Codec.list bookCodec)
+        |> Codec.field "amount" .amount Codec.string
+        |> Codec.field "what" .what Codec.string
+        |> Codec.field "how" .how howCodec
+        |> Codec.field "ticked" .ticked (Codec.list Codec.bytes)
+        |> Codec.field "showing" .showing (Codec.maybe Codec.bytes)
+        |> Codec.field "newName" .newName Codec.string
+        |> Codec.field "note" .note Codec.string
+        |> Codec.done
+
+
+peerCodec : Codec Peers.Peer
+peerCodec =
+    Codec.record Peers.Peer
+        |> Codec.field "id" .id Codec.bytes
+        |> Codec.field "name" .name Codec.string
+        |> Codec.done
+
+
+bookCodec : Codec Book
+bookCodec =
+    Codec.record Book
+        |> Codec.field "id" .id Codec.bytes
+        |> Codec.field "alone" .alone (Codec.maybe Codec.string)
+        |> Codec.field "lines" .lines (Codec.dict Codec.bytes lineCodec)
+        |> Codec.field "theirs" .theirs (Codec.maybe Codec.int)
+        |> Codec.done
+
+
+lineCodec : Codec Line
+lineCodec =
+    Codec.record Line
+        |> Codec.field "id" .id Codec.bytes
+        |> Codec.field "mine" .mine Codec.bool
+        |> Codec.field "pence" .pence Codec.int
+        |> Codec.field "what" .what Codec.string
+        |> Codec.field "at" .at Codec.int
+        |> Codec.field "answer" .answer (Codec.maybe Codec.bool)
+        |> Codec.done
+
+
+howCodec : Codec How
+howCodec =
+    Codec.map
+        (\saved ->
+            case saved of
+                "they owe" ->
+                    TheyOwe
+
+                "I owe" ->
+                    IOwe
+
+                _ ->
+                    Split
+        )
+        (\how ->
+            case how of
+                Split ->
+                    "split"
+
+                TheyOwe ->
+                    "they owe"
+
+                IOwe ->
+                    "I owe"
+        )
+        Codec.string

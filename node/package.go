@@ -30,7 +30,9 @@ func BuildFile(path string) (*Package, error) {
 	if err != nil {
 		return nil, err
 	}
+	alone := true
 	p, err := compiler.CompileWith(string(src), func(name string) (string, bool) {
+		alone = false
 		src, err := os.ReadFile(filepath.Join(filepath.Dir(path), strings.ReplaceAll(name, ".", "/")+".earth"))
 		return string(src), err == nil
 	})
@@ -39,7 +41,7 @@ func BuildFile(path string) (*Package, error) {
 	} else if err != nil {
 		return nil, err
 	}
-	return newPackage(p, src), nil
+	return newPackage(p, src, alone), nil
 }
 
 // BuildStd compiles a module that comes with Earthling, such as Kernel.
@@ -48,17 +50,25 @@ func BuildStd(name string) (*Package, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newPackage(p, nil), nil
+	return newPackage(p, nil, false), nil
 }
 
-func newPackage(p *compiler.Program, src []byte) *Package {
+// newPackage puts what a program exposes in a package. With keep, the source goes in
+// too, for giving the app to others. That is no use if it needs more files. The name
+// of that entry has a space, so nothing in a program can be called that.
+func newPackage(p *compiler.Program, src []byte, keep bool) *Package {
 	hash := core.HashOf(src)
 	var exposed []core.Value
 	for _, name := range slices.Sorted(maps.Keys(p.Exposed)) {
 		exposed = append(exposed, core.Tag(0, core.Bytes(name), core.Bytes(p.Stamps[name]), p.Definitions[name]))
 	}
-	root := core.Encode(core.Tag(0, listValue(exposed...), core.Bytes(p.Name), core.Bytes(hash[:])))
 	all := maps.Clone(p.Boxes)
+	if keep {
+		data := core.Encode(core.Bytes(src))
+		all[core.HashOf(data)] = data
+		exposed = append(exposed, core.Tag(0, core.Bytes("source text"), core.Bytes("source 1"), core.Box{Hash: core.HashOf(data)}))
+	}
+	root := core.Encode(core.Tag(0, listValue(exposed...), core.Bytes(p.Name), core.Bytes(hash[:])))
 	out := &Package{Name: p.Name, Root: core.HashOf(root), Boxes: map[core.Hash][]byte{}, Stamps: p.Stamps}
 	all[out.Root] = root
 	if err := reach(out.Root, out.Boxes, func(h core.Hash) ([]byte, error) { return all[h], nil }); err != nil {

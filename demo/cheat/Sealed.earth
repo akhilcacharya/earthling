@@ -1,0 +1,1034 @@
+module Sealed exposing (app)
+
+{-| THIS COPY CHEATS, to show that the honest one notices. It is apps/Sealed.earth with
+a button that opens the other one's answer as if it had been locked all along. All that
+differs is `CheatClicked`, `cheating`, and what a `Reply` to a cheat's question does.
+
+Ask a friend a question that both of you answer. Neither sees the other's answer
+before giving their own, and nobody can change theirs afterwards.
+
+Whoever asks sends only a lock: a hash of their answer and of random bytes, the salt.
+The other one answers while holding nothing but that lock. Then the first answer is
+opened, and the other node works the lock out again to see that it is the same answer.
+Only the one who asks has to promise anything, so this is all it takes.
+
+It is for two people. With three, someone would have to pass answers on between
+friends who are not linked, and could lie about them.
+-}
+
+
+type Kind
+    = Words
+    | Coin
+
+
+{-| An answer, and the random bytes that keep it from being guessed from its lock.
+The answer to a coin is empty: only the salts count.
+-}
+type alias Secret =
+    { answer : String, salt : Bytes }
+
+
+{-| `Answered` is mine to a question of theirs that is not open yet. `Finished` holds my
+answer and then theirs. `Broken` holds my answer and what they now claim theirs was.
+-}
+type Stage
+    = Locked Secret
+    | ToAnswer
+    | Answered Secret
+    | Finished Secret Secret
+    | Broken String String
+    | Declined
+
+
+{-| One question. `peer` is the other one of the two of us. -}
+type alias Round =
+    { id : Bytes
+    , peer : Bytes
+    , iAsked : Bool
+    , kind : Kind
+    , question : String
+    , lock : Bytes
+    , at : Time
+    , stage : Stage
+    }
+
+
+{-| `rounds` has the newest first. `typed` holds the answers being written, by the peer
+and the id of the round. `acted` is when I last asked, answered or declined.
+-}
+type alias Model =
+    { me : Maybe Peers.Peer
+    , people : List Peers.Peer
+    , rounds : List Round
+    , question : String
+    , answer : String
+    , to : Maybe Bytes
+    , typed : Dict Bytes String
+    , acted : Time
+    , note : String
+    }
+
+
+{-| What the two nodes say to each other. A message holds a list of these, and each is
+safe to repeat, as either side may have been without this app when it was first sent.
+`Hello` asks for everything that still waits for the one who says it.
+-}
+type Wire
+    = Ask Question
+    | Reply Bytes Secret
+    | Open Bytes Secret
+    | Decline Bytes
+    | Hello
+
+
+type alias Question =
+    { id : Bytes, kind : Kind, question : String, lock : Bytes }
+
+
+type Msg
+    = Begin
+    | News Peers.News
+    | LookAgainClicked
+    | ToPicked Bytes
+    | QuestionTyped String
+    | AnswerTyped String
+    | AskClicked
+    | CoinClicked
+    | ReplyTyped Round String
+    | ReplyClicked Round
+    | DeclineClicked Round
+    | SendAgainClicked Round
+    | CheatClicked Round Secret
+
+
+app : App Model Msg
+app =
+    { init = { me = Nothing, people = [], rounds = [], question = "", answer = "", to = Nothing, typed = Dict.empty, acted = 0, note = "" }
+    , incoming = incoming
+    , update = update
+    , view = view
+    , codec = codec
+    }
+
+
+incoming : Incoming -> Maybe Msg
+incoming event =
+    case event of
+        Started ->
+            Just Begin
+
+        Told "network" value ->
+            Maybe.map News (Peers.read value)
+
+        _ ->
+            Nothing
+
+
+{-| The most characters in a question or an answer. -}
+longest : Int
+longest =
+    500
+
+
+{-| The most rounds to keep and to draw. More are kept only while they are not over. -}
+mostRounds : Int
+mostRounds =
+    100
+
+
+{-| The most questions one person may have waiting for the answers of another. -}
+mostWaiting : Int
+mostWaiting =
+    20
+
+
+{-| The most wires in one message. -}
+mostWires : Int
+mostWires =
+    50
+
+
+{-| The most bytes in one message. The network app takes up to 60 kB. -}
+mostBytes : Int
+mostBytes =
+    40000
+
+
+
+-- THE LOCK AND THE COIN
+
+
+{-| The id of the one who asks is inside, so nobody can pass a lock off as their own. -}
+lockOf : Bytes -> Bytes -> Secret -> Bytes
+lockOf round asker secret =
+    Hash.sha256 (Value.toBytes (VList [ VText "sealed 1", VBytes round, VBytes asker, VBytes secret.salt, VText secret.answer ]))
+
+
+{-| Whether the coin picks the one who asked. The other one picks a salt while knowing
+only the lock, and the lock had fixed the first salt by then, so neither can steer it.
+-}
+picksAsker : Bytes -> Secret -> Secret -> Bool
+picksAsker round askers answerers =
+    modBy 2 (Bytes.at 0 (Hash.sha256 (Bytes.concat [ Bytes.fromString "sealed coin 1", round, askers.salt, answerers.salt ]))) == 0
+
+
+
+-- WHAT HAPPENS
+
+
+update : Context -> Msg -> Model -> ( Model, List Effect )
+update context msg model =
+    case msg of
+        Begin ->
+            ( model, [ Peers.ask ] )
+
+        LookAgainClicked ->
+            ( model, [ Peers.ask ] )
+
+        News (Peers.Everyone own peers) ->
+            ( { model | me = Just own, people = peers }, greet model.people peers )
+
+        News (Peers.From peer value) ->
+            case readWires value of
+                Just wires ->
+                    hear context.time peer wires model
+
+                Nothing ->
+                    ( model, [] )
+
+        ToPicked id ->
+            ( { model | to = Just id, note = "" }, [] )
+
+        QuestionTyped words ->
+            ( { model | question = String.left longest words }, [] )
+
+        AnswerTyped words ->
+            ( { model | answer = String.left longest words }, [] )
+
+        AskClicked ->
+            once context model (\_ -> pose context Words (String.trim model.answer) model)
+
+        CoinClicked ->
+            once context model (\_ -> pose context Coin "" model)
+
+        ReplyTyped round words ->
+            ( { model | typed = Dict.insert (keyOf round) (String.left longest words) model.typed }, [] )
+
+        ReplyClicked round ->
+            once context
+                model
+                (\_ ->
+                    let
+                        mine =
+                            { answer = String.trim (typedFor round model), salt = context.random }
+                    in
+                    if not (fits round.kind mine.answer) then
+                        ( { model | note = "Write your answer first." }, [] )
+
+                    else
+                        ( settle round (Answered mine) { model | note = "", acted = context.time }, send round.peer [ Reply round.id mine ] )
+                )
+
+        DeclineClicked round ->
+            once context
+                model
+                (\_ -> ( settle round Declined { model | note = "", acted = context.time }, send round.peer [ Decline round.id ] ))
+
+        SendAgainClicked round ->
+            ( { model | note = "Sent again." }, send round.peer (waitingFor round) )
+
+        CheatClicked round mine ->
+            ( settle round (Locked { mine | answer = cheating }) model, [] )
+
+
+{-| Stands in place of the answer that was locked, until there is one to copy. -}
+cheating : String
+cheating =
+    "whatever they say"
+
+
+{-| Leave out the second click of a double click. By then the next question may have
+moved up under it, and none of this can be taken back.
+-}
+once : Context -> Model -> (() -> ( Model, List Effect )) -> ( Model, List Effect )
+once context model act =
+    if context.time < Time.addSeconds 1 model.acted then
+        ( model, [] )
+
+    else
+        act ()
+
+
+{-| Say hello to those who were not there before. -}
+greet : List Peers.Peer -> List Peers.Peer -> List Effect
+greet before now =
+    let
+        known =
+            List.map .id before
+    in
+    case List.filter (\peer -> not (List.member peer.id known)) now of
+        [] ->
+            []
+
+        [ only ] ->
+            send only.id [ Hello ]
+
+        _ ->
+            [ Peers.toAll (writeWires [ Hello ]) ]
+
+
+{-| Lock an answer and ask. -}
+pose : Context -> Kind -> String -> Model -> ( Model, List Effect )
+pose context kind answer model =
+    let
+        asked =
+            String.trim model.question
+    in
+    case ( model.me, chosen model ) of
+        ( Just own, Just peer ) ->
+            if String.isEmpty asked then
+                ( { model | note = "Write a question first." }, [] )
+
+            else if not (fits kind answer) then
+                ( { model | note = "Write your own answer too. It stays hidden until theirs is in." }, [] )
+
+            else if countWaiting True peer.id model >= mostWaiting then
+                ( { model | note = peer.name ++ " has " ++ String.fromInt mostWaiting ++ " questions from you to answer first." }, [] )
+
+            else
+                let
+                    -- The id is sent now and the salt must stay secret, so they
+                    -- cannot both be the random bytes as they are.
+                    id =
+                        Bytes.left 16 (Hash.sha256 (Bytes.fromString "sealed id" ++ context.random))
+
+                    mine =
+                        { answer = answer, salt = context.random }
+
+                    round =
+                        { id = id
+                        , peer = peer.id
+                        , iAsked = True
+                        , kind = kind
+                        , question = asked
+                        , lock = lockOf id own.id mine
+                        , at = context.time
+                        , stage = Locked mine
+                        }
+                in
+                ( add round { model | question = "", answer = "", note = "", acted = context.time }, send peer.id (waitingFor round) )
+
+        _ ->
+            ( { model | note = "Pick who to ask first." }, [] )
+
+
+{-| The one to ask. Nobody needs to pick when there is only one. -}
+chosen : Model -> Maybe Peers.Peer
+chosen model =
+    case model.people of
+        [ only ] ->
+            Just only
+
+        _ ->
+            Maybe.andThen (\id -> List.head (List.filter (\peer -> peer.id == id) model.people)) model.to
+
+
+{-| Take in a message, and answer all of it with at most one. -}
+hear : Time -> Peers.Peer -> List Wire -> Model -> ( Model, List Effect )
+hear now peer wires model =
+    let
+        ( after, answers ) =
+            List.foldl (takeIn now peer) ( model, [] ) wires
+
+        waiting =
+            if List.member Hello wires then
+                List.concatMap waitingFor (List.filter (\round -> round.peer == peer.id) after.rounds)
+
+            else
+                []
+    in
+    ( after, send peer.id (answers ++ waiting) )
+
+
+{-| Take in one wire. The answers so far have the newest first. A round is found by the
+peer as well as its id, so nobody can touch a round of someone else.
+-}
+takeIn : Time -> Peers.Peer -> Wire -> ( Model, List Wire ) -> ( Model, List Wire )
+takeIn now peer wire ( model, answers ) =
+    let
+        noted words =
+            ( { model | note = peer.name ++ words }, answers )
+    in
+    case wire of
+        Ask asked ->
+            case find False peer.id asked.id model of
+                Just round ->
+                    if round.lock /= asked.lock then
+                        noted " sent a different lock for a question you already have. The first one stands."
+
+                    else
+                        ( model, waitingFor round ++ answers )
+
+                Nothing ->
+                    if countWaiting False peer.id model >= mostWaiting then
+                        ( model, Decline asked.id :: answers )
+
+                    else
+                        ( add
+                            { id = asked.id
+                            , peer = peer.id
+                            , iAsked = False
+                            , kind = asked.kind
+                            , question = asked.question
+                            , lock = asked.lock
+                            , at = now
+                            , stage = ToAnswer
+                            }
+                            model
+                        , answers
+                        )
+
+        Reply id theirs ->
+            case find True peer.id id model of
+                Just round ->
+                    case round.stage of
+                        Locked locked ->
+                            let
+                                mine =
+                                    if locked.answer == cheating then
+                                        { locked | answer = theirs.answer }
+
+                                    else
+                                        locked
+                            in
+                            if fits round.kind theirs.answer then
+                                ( settle round (Finished mine theirs) model, Open id mine :: answers )
+
+                            else
+                                ( model, answers )
+
+                        Finished mine first ->
+                            if first == theirs then
+                                ( model, Open id mine :: answers )
+
+                            else
+                                noted " sent a second answer. The first one stands."
+
+                        _ ->
+                            ( model, answers )
+
+                Nothing ->
+                    ( model, answers )
+
+        Open id theirs ->
+            case find False peer.id id model of
+                Just round ->
+                    case round.stage of
+                        Answered mine ->
+                            if lockOf id peer.id theirs == round.lock then
+                                ( settle round (Finished mine theirs) model, answers )
+
+                            else
+                                ( settle round (Broken mine.answer theirs.answer) model, answers )
+
+                        _ ->
+                            ( model, answers )
+
+                Nothing ->
+                    ( model, answers )
+
+        Decline id ->
+            case find True peer.id id model of
+                Just round ->
+                    case round.stage of
+                        Locked _ ->
+                            ( settle round Declined model, answers )
+
+                        _ ->
+                            ( model, answers )
+
+                Nothing ->
+                    ( model, answers )
+
+        Hello ->
+            ( model, answers )
+
+
+{-| What the other side may have missed and needs to go on. -}
+waitingFor : Round -> List Wire
+waitingFor round =
+    case round.stage of
+        Locked _ ->
+            [ Ask { id = round.id, kind = round.kind, question = round.question, lock = round.lock } ]
+
+        Answered mine ->
+            [ Reply round.id mine ]
+
+        Declined ->
+            if round.iAsked then
+                []
+
+            else
+                [ Decline round.id ]
+
+        _ ->
+            []
+
+
+{-| Send wires in one message, as an event may set off only a few. They come with the
+newest first. If they are too many, the oldest are left out.
+-}
+send : Bytes -> List Wire -> List Effect
+send id wires =
+    let
+        fill left bytes kept =
+            case left of
+                [] ->
+                    kept
+
+                wire :: rest ->
+                    let
+                        after =
+                            bytes + Bytes.length (Value.toBytes (writeWire wire))
+                    in
+                    if after > mostBytes then
+                        kept
+
+                    else
+                        fill rest after (wire :: kept)
+    in
+    case fill (List.take mostWires wires) 0 [] of
+        [] ->
+            []
+
+        some ->
+            [ Peers.to id (writeWires some) ]
+
+
+{-| An answer in words says something, and that to a coin is empty. -}
+fits : Kind -> String -> Bool
+fits kind answer =
+    isBlank answer == (kind == Coin)
+
+
+isBlank : String -> Bool
+isBlank words =
+    String.isEmpty (String.trim words)
+
+
+
+-- ROUNDS
+
+
+find : Bool -> Bytes -> Bytes -> Model -> Maybe Round
+find iAsked peer id model =
+    List.head (List.filter (\round -> round.id == id && round.peer == peer && round.iAsked == iAsked) model.rounds)
+
+
+{-| How many questions wait for an answer: mine to a peer, or a peer's to me. -}
+countWaiting : Bool -> Bytes -> Model -> Int
+countWaiting iAsked peer model =
+    let
+        isWaiting round =
+            case round.stage of
+                Locked _ ->
+                    True
+
+                ToAnswer ->
+                    True
+
+                _ ->
+                    False
+    in
+    List.length (List.filter (\round -> round.peer == peer && round.iAsked == iAsked && isWaiting round) model.rounds)
+
+
+{-| Add a round. If there are too many, the oldest that are over go. -}
+add : Round -> Model -> Model
+add round model =
+    let
+        without tooMany oldestFirst =
+            case oldestFirst of
+                [] ->
+                    []
+
+                one :: rest ->
+                    if tooMany <= 0 then
+                        oldestFirst
+
+                    else if isOver one then
+                        without (tooMany - 1) rest
+
+                    else
+                        one :: without tooMany rest
+    in
+    { model | rounds = round :: List.reverse (without (List.length model.rounds + 1 - mostRounds) (List.reverse model.rounds)) }
+
+
+isOver : Round -> Bool
+isOver round =
+    case round.stage of
+        Finished _ _ ->
+            True
+
+        Broken _ _ ->
+            True
+
+        Declined ->
+            True
+
+        _ ->
+            False
+
+
+{-| Move a round on, which also ends the writing of an answer to it. -}
+settle : Round -> Stage -> Model -> Model
+settle round stage model =
+    { model
+        | rounds =
+            List.map
+                (\one ->
+                    if one.id == round.id && one.peer == round.peer && one.iAsked == round.iAsked then
+                        { one | stage = stage }
+
+                    else
+                        one
+                )
+                model.rounds
+        , typed = Dict.remove (keyOf round) model.typed
+    }
+
+
+keyOf : Round -> Bytes
+keyOf round =
+    round.peer ++ round.id
+
+
+typedFor : Round -> Model -> String
+typedFor round model =
+    Maybe.withDefault "" (Dict.get (keyOf round) model.typed)
+
+
+
+-- SCREEN
+
+
+{-| The page knows a field only by its place. So the questions to answer have a list of
+their own with the newest last, where a new one does not move the one being answered.
+-}
+view : Model -> Html Msg
+view model =
+    let
+        ( toAnswer, others ) =
+            List.partition (\round -> round.stage == ToAnswer) model.rounds
+
+        firstToAnswer =
+            List.take mostRounds (List.reverse toAnswer)
+
+        section heading rounds =
+            if List.isEmpty rounds then
+                Html.none
+
+            else
+                Html.div [] [ Html.h2 [] [ Html.text heading ], Html.ul [] (List.map (viewRound model) rounds) ]
+    in
+    Html.div []
+        [ Html.h1 [] [ Html.text "Sealed" ]
+        , Html.p [ Html.class "quiet" ] [ Html.text "Ask a question you both answer. Neither of you sees the other's answer before giving your own, and nobody can change theirs afterwards." ]
+        , Html.p [ Html.class "banner" ] [ Html.text model.note ]
+        , if List.isEmpty model.people then
+            Html.section [ Html.class "break" ]
+                [ Html.span [] [ Html.text "You have no peers yet. Connect to someone in the network app first." ]
+                , Html.button [ Html.onClick LookAgainClicked ] [ Html.text "Look again" ]
+                ]
+
+          else
+            viewAsk model
+        , section "Waiting for your answer" firstToAnswer
+        , section "Questions so far" (List.take (mostRounds - List.length firstToAnswer) others)
+        , if List.length model.rounds > mostRounds then
+            Html.p [ Html.class "quiet" ] [ Html.text "There are more questions than fit here. Answer some, or say no thanks, to see the rest." ]
+
+          else
+            Html.none
+        , Html.p [ Html.class "count" ]
+            [ Html.small []
+                [ Html.text "What this cannot do: whoever asks gets the other answer first, and may then never open their own. From here that looks the same as being offline, so it only says that it is not open yet. It also proves nothing if the two of you talk on the phone." ]
+            ]
+        ]
+
+
+viewAsk : Model -> Html Msg
+viewAsk model =
+    let
+        picked =
+            Maybe.map .id (chosen model)
+
+        viewPerson peer =
+            Html.button
+                [ Html.class
+                    (if picked == Just peer.id then
+                        "main"
+
+                     else
+                        ""
+                    )
+                , Html.onClick (ToPicked peer.id)
+                ]
+                [ Html.text peer.name ]
+    in
+    Html.div []
+        [ Html.h2 [] [ Html.text "Ask someone" ]
+        , Html.section [ Html.class "break" ] (List.map viewPerson model.people)
+        , Html.section [ Html.class "sign" ]
+            [ Html.input [ Html.placeholder "A question for both of you", Html.value model.question, Html.onInput QuestionTyped ] [] ]
+        , Html.section [ Html.class "sign" ]
+            [ Html.input [ Html.placeholder "Your own answer, hidden until theirs is in", Html.value model.answer, Html.onInput AnswerTyped ] []
+            , Html.button [ Html.class "main", Html.onClick AskClicked ] [ Html.text "Lock it and ask" ]
+            ]
+        , Html.section [ Html.class "break" ]
+            [ Html.span [] [ Html.text "Or let a coin pick one of the two of you:" ]
+            , Html.button [ Html.onClick CoinClicked ] [ Html.text "Flip a coin" ]
+            ]
+        ]
+
+
+viewRound : Model -> Round -> Html Msg
+viewRound model round =
+    let
+        known =
+            List.head (List.filter (\peer -> peer.id == round.peer) model.people)
+
+        name =
+            Maybe.withDefault ("someone no longer here (" ++ Bytes.toHex (Bytes.left 4 round.peer) ++ ")") (Maybe.map .name known)
+
+        line words =
+            Html.p [] [ Html.text words ]
+
+        quiet words =
+            Html.p [ Html.class "quiet" ] [ Html.text words ]
+
+        youSaid answer =
+            line ("You said: " ++ answer)
+
+        -- Enough of the lock for two people to compare. The nodes compare all of it.
+        lockShown =
+            "lock " ++ Bytes.toHex (Bytes.left 2 round.lock) ++ " " ++ Bytes.toHex (Bytes.slice 2 4 round.lock)
+
+        -- Nothing reaches someone who is not a peer. If they come back, `greet` sees to it.
+        again =
+            if known == Nothing then
+                Html.none
+
+            else
+                Html.button [ Html.onClick (SendAgainClicked round) ] [ Html.text "Send it again" ]
+
+        choices first label =
+            Html.section [ Html.class "sign" ]
+                (first
+                    ++ [ Html.button [ Html.class "main", Html.onClick (ReplyClicked round) ] [ Html.text label ]
+                       , Html.button [ Html.onClick (DeclineClicked round) ] [ Html.text "No thanks" ]
+                       ]
+                )
+
+        coinPicked isMe =
+            Html.p []
+                [ Html.strong []
+                    [ Html.text
+                        ("The coin picked "
+                            ++ (if isMe then
+                                    "you."
+
+                                else
+                                    name ++ "."
+                               )
+                        )
+                    ]
+                ]
+
+        ( lines, extra ) =
+            case ( round.stage, round.kind ) of
+                ( Locked mine, Words ) ->
+                    ( [ youSaid mine.answer, line ("It is locked (" ++ lockShown ++ "). Waiting for " ++ name ++ " to answer."), Html.p [] [ Html.button [ Html.onClick (CheatClicked round mine) ] [ Html.text "Cheat: claim I said the same" ] ] ], again )
+
+                ( Locked _, Coin ) ->
+                    ( [ line ("Your half of the coin is locked (" ++ lockShown ++ "). Waiting for " ++ name ++ " to flip.") ], again )
+
+                ( ToAnswer, Words ) ->
+                    ( [ line (name ++ " asks this, and has already locked an answer (" ++ lockShown ++ "). You will see it when you have given yours.")
+                      , choices [ Html.input [ Html.placeholder "Your answer", Html.value (typedFor round model), Html.onInput (ReplyTyped round) ] [] ] "Answer"
+                      , quiet "You cannot change your answer afterwards."
+                      ]
+                    , Html.none
+                    )
+
+                ( ToAnswer, Coin ) ->
+                    ( [ line (name ++ " wants a coin to pick one of you, and has already locked their half (" ++ lockShown ++ ")."), choices [] "Flip" ], Html.none )
+
+                ( Answered mine, Words ) ->
+                    ( [ youSaid mine.answer, line ("You cannot change it now. The answer from " ++ name ++ " is not open yet.") ], again )
+
+                ( Answered _, Coin ) ->
+                    ( [ line ("You have flipped. The half from " ++ name ++ " is not open yet. If it never opens, count the toss as lost by " ++ name ++ ".") ], again )
+
+                ( Finished mine theirs, Words ) ->
+                    ( [ youSaid mine.answer
+                      , line (name ++ " said: " ++ theirs.answer)
+                      , quiet
+                            (if round.iAsked then
+                                name ++ " answered without seeing yours."
+
+                             else
+                                "The lock matches: " ++ name ++ " chose that before seeing yours."
+                            )
+                      ]
+                    , Html.none
+                    )
+
+                ( Finished mine theirs, Coin ) ->
+                    ( [ coinPicked
+                            (if round.iAsked then
+                                picksAsker round.id mine theirs
+
+                             else
+                                not (picksAsker round.id theirs mine)
+                            )
+                      , quiet "Neither of you could steer it."
+                      ]
+                    , Html.none
+                    )
+
+                ( Broken mine claimed, Words ) ->
+                    ( [ Html.p [ Html.class "alarm" ] [ Html.text ("The answer from " ++ name ++ " does not match what was locked.") ]
+                      , youSaid mine
+                      , line (name ++ " now claims: " ++ claimed)
+                      , quiet (name ++ " locked a different answer before seeing yours.")
+                      ]
+                    , Html.none
+                    )
+
+                ( Broken _ _, Coin ) ->
+                    ( [ Html.p [ Html.class "alarm" ] [ Html.text ("The half from " ++ name ++ " does not match what was locked. Count the toss as lost by " ++ name ++ ".") ] ], Html.none )
+
+                ( Declined, _ ) ->
+                    ( [ line
+                            (if round.iAsked then
+                                name ++ " did not take this question."
+
+                             else
+                                "You said no thanks to " ++ name ++ "."
+                            )
+                      ]
+                    , Html.none
+                    )
+    in
+    Html.li []
+        [ Html.strong [] [ Html.text round.question ]
+        , Html.div [ Html.class "said" ]
+            (lines ++ [ Html.small [] [ Html.text ("with " ++ name ++ " · " ++ String.left 16 (Time.toText round.at) ++ " UTC") ] ])
+        , extra
+        ]
+
+
+
+-- BETWEEN NODES
+
+
+writeWires : List Wire -> Value
+writeWires wires =
+    VList (List.map writeWire wires)
+
+
+writeWire : Wire -> Value
+writeWire wire =
+    case wire of
+        Ask asked ->
+            VVariant "Ask" [ VBytes asked.id, kindCodec.encode asked.kind, VText asked.question, VBytes asked.lock ]
+
+        Reply id mine ->
+            VVariant "Reply" (VBytes id :: writeSecret mine)
+
+        Open id mine ->
+            VVariant "Open" (VBytes id :: writeSecret mine)
+
+        Decline id ->
+            VVariant "Decline" [ VBytes id ]
+
+        Hello ->
+            VVariant "Hello" []
+
+
+{-| Read a message. If any part of it makes no sense, all of it is dropped. -}
+readWires : Value -> Maybe (List Wire)
+readWires value =
+    case value of
+        VList parts ->
+            let
+                wires =
+                    List.filterMap readWire (List.take (mostWires + 1) parts)
+            in
+            if List.length wires == List.length parts && List.length wires <= mostWires then
+                Just wires
+
+            else
+                Nothing
+
+        _ ->
+            Nothing
+
+
+readWire : Value -> Maybe Wire
+readWire value =
+    let
+        when isGood wire =
+            if isGood then
+                Just wire
+
+            else
+                Nothing
+
+        isSecret id answer salt =
+            Bytes.length id == 16 && Bytes.length salt == 32 && String.length answer <= longest
+    in
+    case value of
+        VVariant "Ask" [ VBytes id, savedKind, VText asked, VBytes lock ] ->
+            case kindCodec.decode savedKind of
+                Ok kind ->
+                    when (Bytes.length id == 16 && Bytes.length lock == 32 && not (isBlank asked) && String.length asked <= longest)
+                        (Ask { id = id, kind = kind, question = asked, lock = lock })
+
+                Err _ ->
+                    Nothing
+
+        VVariant "Reply" [ VBytes id, VText answer, VBytes salt ] ->
+            when (isSecret id answer salt) (Reply id { answer = answer, salt = salt })
+
+        VVariant "Open" [ VBytes id, VText answer, VBytes salt ] ->
+            when (isSecret id answer salt) (Open id { answer = answer, salt = salt })
+
+        VVariant "Decline" [ VBytes id ] ->
+            when (Bytes.length id == 16) (Decline id)
+
+        VVariant "Hello" [] ->
+            Just Hello
+
+        _ ->
+            Nothing
+
+
+writeSecret : Secret -> List Value
+writeSecret secret =
+    [ VText secret.answer, VBytes secret.salt ]
+
+
+
+-- SAVING
+
+
+codec : Codec Model
+codec =
+    Codec.record Model
+        |> Codec.field "me" .me (Codec.maybe peerCodec)
+        |> Codec.field "people" .people (Codec.list peerCodec)
+        |> Codec.field "rounds" .rounds (Codec.list roundCodec)
+        |> Codec.field "question" .question Codec.string
+        |> Codec.field "answer" .answer Codec.string
+        |> Codec.field "to" .to (Codec.maybe Codec.bytes)
+        |> Codec.field "typed" .typed (Codec.dict Codec.bytes Codec.string)
+        |> Codec.field "acted" .acted Codec.int
+        |> Codec.field "note" .note Codec.string
+        |> Codec.done
+
+
+peerCodec : Codec Peers.Peer
+peerCodec =
+    Codec.record Peers.Peer
+        |> Codec.field "id" .id Codec.bytes
+        |> Codec.field "name" .name Codec.string
+        |> Codec.done
+
+
+roundCodec : Codec Round
+roundCodec =
+    Codec.record Round
+        |> Codec.field "id" .id Codec.bytes
+        |> Codec.field "peer" .peer Codec.bytes
+        |> Codec.field "iAsked" .iAsked Codec.bool
+        |> Codec.field "kind" .kind kindCodec
+        |> Codec.field "question" .question Codec.string
+        |> Codec.field "lock" .lock Codec.bytes
+        |> Codec.field "at" .at Codec.int
+        |> Codec.field "stage" .stage { encode = writeStage, decode = readStage }
+        |> Codec.done
+
+
+kindCodec : Codec Kind
+kindCodec =
+    { encode =
+        \kind ->
+            case kind of
+                Words ->
+                    VVariant "Words" []
+
+                Coin ->
+                    VVariant "Coin" []
+    , decode =
+        \value ->
+            case value of
+                VVariant "Words" [] ->
+                    Ok Words
+
+                VVariant "Coin" [] ->
+                    Ok Coin
+
+                _ ->
+                    Err "expected Words or Coin"
+    }
+
+
+writeStage : Stage -> Value
+writeStage stage =
+    case stage of
+        Locked mine ->
+            VVariant "Locked" (writeSecret mine)
+
+        ToAnswer ->
+            VVariant "ToAnswer" []
+
+        Answered mine ->
+            VVariant "Answered" (writeSecret mine)
+
+        Finished mine theirs ->
+            VVariant "Finished" (writeSecret mine ++ writeSecret theirs)
+
+        Broken mine claimed ->
+            VVariant "Broken" [ VText mine, VText claimed ]
+
+        Declined ->
+            VVariant "Declined" []
+
+
+readStage : Value -> Result String Stage
+readStage value =
+    case value of
+        VVariant "Locked" [ VText answer, VBytes salt ] ->
+            Ok (Locked { answer = answer, salt = salt })
+
+        VVariant "ToAnswer" [] ->
+            Ok ToAnswer
+
+        VVariant "Answered" [ VText answer, VBytes salt ] ->
+            Ok (Answered { answer = answer, salt = salt })
+
+        VVariant "Finished" [ VText answer, VBytes salt, VText theirAnswer, VBytes theirSalt ] ->
+            Ok (Finished { answer = answer, salt = salt } { answer = theirAnswer, salt = theirSalt })
+
+        VVariant "Broken" [ VText answer, VText claimed ] ->
+            Ok (Broken answer claimed)
+
+        VVariant "Declined" [] ->
+            Ok Declined
+
+        _ ->
+            Err "expected a stage"

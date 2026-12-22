@@ -1,4 +1,4 @@
-module Html exposing (Attribute, Html, a, attribute, button, class, code, div, em, footer, form, h1, h2, h3, handler, header, href, input, label, li, map, none, node, onClick, onInput, p, placeholder, section, small, span, strong, table, td, text, textarea, th, title, tr, type_, ul, value, toValue)
+module Html exposing (Attribute, Html, a, attribute, button, class, code, div, em, footer, form, h1, h2, h3, handler, header, href, input, label, li, map, none, node, onClick, onInput, p, placeholder, section, small, span, strong, table, td, text, textarea, th, title, toText, tr, type_, ul, value, toValue)
 
 {-| Screens, as plain data. -}
 
@@ -275,6 +275,78 @@ number html next =
                 ]
             , end
             )
+
+
+{-| The same screen as text for a browser with no link to the node, such as a guest's.
+What it says is always escaped. Only plain tags and attributes are written, and
+nothing that could run a script. Handlers are left out, so use a `form` instead.
+-}
+toText : Html msg -> String
+toText html =
+    String.concat (List.reverse (write html []))
+
+
+write : Html msg -> List String -> List String
+write html before =
+    case html of
+        Text words ->
+            escape words :: before
+
+        Node tag attributes children ->
+            if not (List.member tag plainTags) then
+                List.foldl write before children
+
+            else
+                let
+                    opened =
+                        ("<" ++ tag ++ String.concat (List.map writeAttribute attributes) ++ ">") :: before
+                in
+                if tag == "input" then
+                    opened
+
+                else
+                    ("</" ++ tag ++ ">") :: List.foldl write opened children
+
+
+writeAttribute : Attribute msg -> String
+writeAttribute one =
+    case one of
+        Attribute name words ->
+            let
+                isLink =
+                    name == "href" || name == "action"
+
+                isSafe =
+                    not isLink || List.any (\start -> String.startsWith start words) [ "/", "#", "http://", "https://" ]
+            in
+            if List.member name plainAttributes && isSafe then
+                " " ++ name ++ "=\"" ++ escape words ++ "\""
+
+            else
+                ""
+
+        _ ->
+            ""
+
+
+plainTags : List String
+plainTags =
+    [ "a", "button", "code", "div", "em", "footer", "form", "h1", "h2", "h3", "header", "input", "label", "li", "p", "section", "small", "span", "strong", "table", "td", "textarea", "th", "tr", "ul" ]
+
+
+plainAttributes : List String
+plainAttributes =
+    [ "action", "class", "href", "maxlength", "method", "name", "placeholder", "required", "title", "type", "value" ]
+
+
+escape : String -> String
+escape words =
+    words
+        |> String.replace "&" "&amp;"
+        |> String.replace "<" "&lt;"
+        |> String.replace ">" "&gt;"
+        |> String.replace "\"" "&quot;"
+        |> String.replace "'" "&#39;"
 
 
 {-| The message for the handler with a number, given what was typed. -}

@@ -1,4 +1,4 @@
-module App exposing (App, Command(..), Context, Effect(..), Exposed, Grant(..), Host, Id, Incoming(..), Name, Package, Running(..), Screen, Unknown, open, run)
+module App exposing (App, AppInfo, Command(..), Context, Decision(..), Effect(..), Exposed, Grant(..), Host, Id, Incoming(..), Name, Package, Proposal, Running(..), Screen, Unknown, fingerprint, isControl, isGiftName, longestSource, newApp, open, run)
 
 {-| What an app is, and everything it can be told or ask for. -}
 
@@ -33,7 +33,8 @@ type alias Screen =
 
 
 {-| `Woke` says that the node has started again. Only the app that holds `PeerLink`
-hears it.
+hears it. `Apps`, `SourceOf` and `Decided` are answers to `ListApps`, `ReadSource` and
+`Propose`. `Apps` also comes whenever an app is installed, upgraded or removed.
 -}
 type Incoming
     = Started
@@ -44,8 +45,14 @@ type Incoming
     | Packet String Bytes
     | Line String
     | Woke
+    | Apps (List AppInfo)
+    | SourceOf Name (Maybe String)
+    | Decided Bytes Decision
 
 
+{-| `Propose` puts a new app forward under a label of the asking app's choice. The
+kernel builds it and asks the owner, on a screen of its own.
+-}
 type Effect
     = SetTimer String Time
     | CancelTimer String
@@ -55,8 +62,14 @@ type Effect
     | Print String
     | SendPacket String Bytes
     | Perform Command
+    | ListApps
+    | ReadSource Name
+    | Propose Bytes Proposal
 
 
+{-| `GiveApps` lets an app read the source of the others and put new ones forward. It
+cannot install anything.
+-}
 type Grant
     = Timers
     | WebServe
@@ -65,6 +78,7 @@ type Grant
     | Console
     | Talk Name
     | Admin
+    | GiveApps
 
 
 type Command
@@ -73,6 +87,28 @@ type Command
     | Remove Name
     | ReplaceKernel (Box Package)
     | SetBudget Int
+
+
+{-| An installed app, for one that gives apps to others. `whyNot` says why this one
+cannot be given, if so. The hash is that of its source.
+-}
+type alias AppInfo =
+    { name : Name, size : Int, hash : Bytes, grants : List Grant, whyNot : Maybe String }
+
+
+{-| An app that someone gave: what it wants to be called and allowed, and who it is
+said to be from.
+-}
+type alias Proposal =
+    { name : Name, source : String, asks : List Grant, from : String }
+
+
+{-| What became of a proposal. `Busy` means that too many are waiting, so try later. -}
+type Decision
+    = Installed
+    | TurnedDown
+    | DoesNotWork String
+    | Busy
 
 
 {-| A compiled module. Each name it exposes has a stamp of its type. -}
@@ -166,3 +202,55 @@ open name stamp package =
                         look rest
     in
     look package.exposed
+
+
+-- GIVING APPS
+
+
+{-| The most bytes of source an app may have to be given to someone. It has to fit in
+one message.
+-}
+longestSource : Int
+longestSource =
+    40000
+
+
+{-| What the menu calls the kernel's own screen, so no app may have this name. -}
+newApp : Name
+newApp =
+    "new app"
+
+
+{-| Whether an app that is given may have this name. Nobody chose it here, so it must
+not pass for another by using letters that look the same, or only a capital.
+-}
+isGiftName : String -> Bool
+isGiftName name =
+    let
+        isPlain char =
+            (char >= 'a' && char <= 'z') || Char.isDigit char || char == ' ' || char == '-' || char == '_'
+    in
+    (name /= "")
+        && (Bytes.length (String.toBytes name) <= 40)
+        && (name /= newApp)
+        && (String.trim name == name)
+        && not (String.contains "  " name)
+        && List.all isPlain (String.toList name)
+
+
+{-| What nobody can be given an app with, as it gives control of the whole node. Only
+the command line can allow these.
+-}
+isControl : Grant -> Bool
+isControl grant =
+    List.member grant [ PeerLink, Console, Admin, GiveApps ]
+
+
+{-| A short form of the hash of an app's source, for two people to read out to each
+other and compare. It is long enough that nobody can make another source to match.
+-}
+fingerprint : Bytes -> String
+fingerprint hash =
+    [ 0, 2, 4, 6 ]
+        |> List.map (\at -> Bytes.toHex (Bytes.slice at (at + 2) hash))
+        |> String.join " "

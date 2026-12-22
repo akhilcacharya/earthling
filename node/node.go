@@ -208,6 +208,7 @@ type Options struct {
 	Peers     string // address for packets from peers, or empty for none
 	BoxCache  int    // most bytes of boxes to keep in memory
 	TestClock bool   // time moves only when told to
+	Program   string // the earthling program, which builds apps that others give; if empty, this one
 	Console   io.Reader
 	Out       io.Writer
 	Log       *log.Logger
@@ -239,6 +240,8 @@ type Node struct {
 	web      *web
 	peers    *peers
 	commands *control
+
+	buildLimit time.Duration // for an app that someone gave
 }
 
 // Open loads a node: its last snapshot, then every event since.
@@ -250,7 +253,7 @@ func Open(dir string, opt Options) (*Node, error) {
 		opt.Out = io.Discard
 	}
 	n := &Node{dir: dir, opt: opt, inputs: make(chan input, 256), quit: make(chan struct{}),
-		stopped: make(chan struct{}), asks: make(chan func()), savedAt: time.Now()}
+		stopped: make(chan struct{}), asks: make(chan func()), savedAt: time.Now(), buildLimit: buildLimit}
 	if _, err := os.Stat(filepath.Join(dir, "log")); err != nil {
 		return nil, fmt.Errorf("%s does not hold a node. Make one with earthling init", dir)
 	}
@@ -517,6 +520,11 @@ func (n *Node) release(e core.Value) error {
 			n.commands.done(id, words, nil)
 		} else {
 			n.commands.done(id, "", errors.New(words))
+		}
+	case effectBuild:
+		f := fields(2)
+		if id, source := r.int(f[0]), r.text(f[1]); r.err == nil {
+			go n.build(id, source)
 		}
 	default:
 		return fmt.Errorf("there is no effect %d", t.Tag)

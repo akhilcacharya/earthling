@@ -1,0 +1,267 @@
+module Shopping exposing (app)
+
+{-| A shopping list that two people can keep together. This file is written as if for
+one: see `app` at the end for the rest.
+-}
+
+import Together exposing (Do(..), Rules)
+
+
+type alias Item =
+    { id : Bytes, text : String, done : Bool }
+
+
+type Msg
+    = Add String
+    | Tick Bytes Bool
+    | Rename Bytes String
+    | Remove (List Bytes)
+
+
+rules : Rules (List Item) Msg
+rules =
+    { version = 1
+    , thing = "list"
+    , first = "Shopping"
+    , init = []
+    , act = act
+    , view = view
+    , model = listCodec
+    , msg = msgCodec
+    }
+
+
+mostItems : Int
+mostItems =
+    100
+
+
+act : Bytes -> Msg -> List Item -> List Item
+act id msg items =
+    let
+        change wanted f =
+            List.map
+                (\item ->
+                    if item.id == wanted then
+                        f item
+
+                    else
+                        item
+                )
+                items
+    in
+    case msg of
+        Add words ->
+            if List.length items >= mostItems || not (isGood words) then
+                items
+
+            else
+                items ++ [ { id = id, text = words, done = False } ]
+
+        Tick wanted done ->
+            change wanted (\item -> { item | done = done })
+
+        Rename wanted words ->
+            if isGood words then
+                change wanted (\item -> { item | text = words })
+
+            else
+                items
+
+        Remove gone ->
+            List.filter (\item -> not (List.member item.id gone)) items
+
+
+{-| Whether a text could have come from our own screen. Hundreds of changes may be made
+at once, so this has to be quick.
+-}
+isGood : String -> Bool
+isGood words =
+    words /= "" && Bytes.length (String.toBytes words) <= 400
+
+
+{-| Make a good text of what was typed: at most 100 characters. Cut it first, as no end
+of text can be pasted.
+-}
+clean : String -> String
+clean words =
+    String.trim (String.left 100 words)
+
+
+
+-- VIEW
+
+
+view : (String -> Maybe String) -> List Item -> Html (Do Msg)
+view typed items =
+    let
+        new =
+            Maybe.withDefault "" (typed "new")
+
+        ( done, open ) =
+            List.partition .done items
+    in
+    Html.div []
+        [ Html.section [ Html.class "sign" ]
+            [ Html.input [ Html.placeholder "Add something", Html.value new, Html.onInput (Typed "new") ] []
+            , Html.button
+                [ Html.class "main"
+                , Html.onClick
+                    (if clean new == "" || List.length items >= mostItems then
+                        Typed "new" new
+
+                     else
+                        Did [ "new" ] (Add (clean new))
+                    )
+                ]
+                [ Html.text "Add" ]
+            ]
+        , Html.p [ Html.class "quiet" ]
+            [ Html.text
+                (if List.isEmpty items then
+                    "Nothing to get yet."
+
+                 else if List.length items >= mostItems then
+                    "This list is full. Remove something first."
+
+                 else
+                    String.fromInt (List.length open) ++ " to get, " ++ String.fromInt (List.length done) ++ " in the basket."
+                )
+            ]
+        , Html.ul [] (List.map (viewItem typed) (open ++ done))
+        , if List.isEmpty done then
+            Html.none
+
+          else
+            Html.p [] [ Html.button [ Html.onClick (Did [] (Remove (List.map .id done))) ] [ Html.text "Remove all that is in the basket" ] ]
+        ]
+
+
+viewItem : (String -> Maybe String) -> Item -> Html (Do Msg)
+viewItem typed item =
+    let
+        field =
+            "rename " ++ Bytes.toHex item.id
+
+        button words msg =
+            Html.button [ Html.onClick msg ] [ Html.text words ]
+    in
+    Html.li []
+        (Html.strong [] [ Html.text item.text ]
+            :: (case typed field of
+                    Just words ->
+                        let
+                            wanted =
+                                clean words
+                        in
+                        [ Html.input [ Html.placeholder "What to get instead", Html.value words, Html.onInput (Typed field) ] []
+                        , button "Save"
+                            (if wanted == "" || wanted == item.text then
+                                Forget field
+
+                             else
+                                Did [ field ] (Rename item.id wanted)
+                            )
+                        ]
+
+                    Nothing ->
+                        [ Html.span [ Html.class "said" ]
+                            [ Html.text
+                                (if item.done then
+                                    "In the basket"
+
+                                 else
+                                    ""
+                                )
+                            ]
+                        , Html.div [ Html.class "break" ]
+                            [ if item.done then
+                                button "Not yet" (Did [] (Tick item.id False))
+
+                              else
+                                button "Got it" (Did [] (Tick item.id True))
+                            , button "Change" (Typed field item.text)
+                            , button "Remove" (Did [ field ] (Remove [ item.id ]))
+                            ]
+                        ]
+               )
+        )
+
+
+
+-- CODECS
+
+
+{-| Lists also come from others, so one that is too long to show is refused. The id of
+everything we made has 8 bytes.
+-}
+listCodec : Codec (List Item)
+listCodec =
+    let
+        items =
+            Codec.list
+                (Codec.record Item
+                    |> Codec.field "id" .id Codec.bytes
+                    |> Codec.field "text" .text Codec.string
+                    |> Codec.field "done" .done Codec.bool
+                    |> Codec.done
+                )
+
+        decode value =
+            case items.decode value of
+                Ok list ->
+                    if List.length list > mostItems || not (List.all (\item -> isGood item.text && Bytes.length item.id == 8) list) then
+                        Err "not a list that could be made here"
+
+                    else
+                        Ok list
+
+                Err why ->
+                    Err why
+    in
+    { encode = items.encode, decode = decode }
+
+
+msgCodec : Codec Msg
+msgCodec =
+    { encode =
+        \msg ->
+            case msg of
+                Add words ->
+                    VVariant "Add" [ VText words ]
+
+                Tick id done ->
+                    VVariant "Tick" [ VBytes id, Codec.bool.encode done ]
+
+                Rename id words ->
+                    VVariant "Rename" [ VBytes id, VText words ]
+
+                Remove gone ->
+                    VVariant "Remove" (List.map VBytes gone)
+    , decode =
+        \value ->
+            case value of
+                VVariant "Add" [ VText words ] ->
+                    Ok (Add words)
+
+                VVariant "Tick" [ VBytes id, done ] ->
+                    Result.map (Tick id) (Codec.bool.decode done)
+
+                VVariant "Rename" [ VBytes id, VText words ] ->
+                    Ok (Rename id words)
+
+                VVariant "Remove" gone ->
+                    Result.map Remove (Result.combine (List.map Codec.bytes.decode gone))
+
+                _ ->
+                    Err "not a change to a shopping list"
+    }
+
+
+
+-- FOR TWO
+
+
+app : App (Together.Model (List Item) Msg) (Together.Msg Msg)
+app =
+    Together.together rules

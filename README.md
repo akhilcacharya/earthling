@@ -7,6 +7,8 @@ first compiler are in Go.
 Built: steps 1 to 8 of the spec's 9. Step 9, a compiler written in its own language,
 is left out on purpose.
 
+See [the guide](docs/guide.md) for how it works and what it cannot do yet.
+
 ## Try it
 
 ```
@@ -52,8 +54,38 @@ two can reach each other through their routers.
 node takes over the name of the old one, with its peers but not its other data. If
 someone steals a node's keys, this also takes the name back.
 
+## Give an app to someone
+
+Install Give on both nodes, next to the network app:
+
+```
+bin/earthling install mynode apps/Give.earth --grant GiveApps --grant "Talk network"
+```
+
+It sends the source of an app to a peer. There, "Look at it" puts it on a screen called
+"new app", which belongs to the kernel and not to any app. It says what the app asks
+for, shows its source, and lets you cross out what it may not do. The node builds the
+app itself, so what runs is what you could read. Nobody can give an app that has control
+of a node, such as the network app, or one made of several files.
+
+To allow later what you crossed out, have the same app sent again.
+
+A node made by an older version needs `replace-kernel` first.
+
+## The other apps
+
+| App | For | Grants |
+| --- | --- | --- |
+| `apps/Potluck.earth` | lists that guests fill in from a plain web page | `WebServe` |
+| `apps/Shopping.earth` | a list that two people keep together | `Talk network` |
+| `apps/Tab.earth` | who owes whom | `Talk network` |
+| `apps/Sealed.earth` | questions you both answer before either sees the other's | `Talk network` |
+
+`demo/cheat/Sealed.earth` is a changed Sealed that cheats, to see it caught.
+
 ## What is where
 
+- `docs/guide.md`: how it all works
 - `docs/core.md`: exact definition of the core
 - `core/`: values, saved form and evaluator
 - `compiler/`: checks types and compiles the language to core
@@ -64,7 +96,7 @@ someone steals a node's keys, this also takes the name back.
 - `node/`: the runtime: log, store, clock, web server, peers
 - `web/`: the browser page. `bun install && bun run build` writes it to `node/page`,
   which is part of the program
-- `apps/`: the network app, its keys and its Noise handshake
+- `apps/`: the network app, its keys and its Noise handshake, and the apps above
 - `demo/`: notes, the guestbook and its later versions, and the acceptance test
 - `cmd/earthling/`: the command
 

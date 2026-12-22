@@ -64,7 +64,7 @@ type clock struct {
 
 type timer struct {
 	at   int64
-	real *time.Timer // nil for a test clock
+	real *time.Timer // nil if it waits for a test clock to advance
 }
 
 func newClock(n *Node, test bool, last int64) *clock {
@@ -85,8 +85,13 @@ func (c *clock) set(id, at int64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	t := &timer{at: at}
+	now := c.time
 	if !c.test {
-		wait := min(max(at-time.Now().UnixMilli(), 0), int64(24*time.Hour/time.Millisecond)*365)
+		now = time.Now().UnixMilli()
+	}
+	// One that is due already goes off by itself on a test clock too.
+	if !c.test || at <= now {
+		wait := min(max(at-now, 0), int64(24*time.Hour/time.Millisecond)*365)
 		t.real = time.AfterFunc(time.Duration(wait)*time.Millisecond, func() {
 			c.mu.Lock()
 			current := c.timers[id] == t
@@ -244,7 +249,7 @@ func (p *peers) stop() {
 }
 
 func (p *peers) receive(n *Node) {
-	var limit limiter
+	limit := limiter{perSource: packetsPerSource, inAll: packetsInAll}
 	b := make([]byte, maxPacket+1)
 	for {
 		size, from, err := p.conn.ReadFromUDPAddrPort(b)
@@ -270,6 +275,8 @@ func (p *peers) receive(n *Node) {
 
 // limiter counts packets in each second.
 type limiter struct {
+	perSource, inAll int
+
 	second int64
 	all    int
 	from   map[netip.Addr]int
@@ -285,7 +292,7 @@ func (l *limiter) allow(from netip.Addr, now time.Time) bool {
 			from = prefix.Addr()
 		}
 	}
-	if l.all >= packetsInAll || l.from[from] >= packetsPerSource {
+	if l.all >= l.inAll || l.from[from] >= l.perSource {
 		return false
 	}
 	l.all++

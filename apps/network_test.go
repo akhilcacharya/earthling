@@ -5,6 +5,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/akhilcacharya/earthling/core"
 )
 
 func numbered(what string, n int) (out []string) {
@@ -38,7 +40,7 @@ func TestTwoNodes(t *testing.T) {
 	if w.packets != before {
 		t.Errorf("%d packets while idle", w.packets-before)
 	}
-	t.Logf("largest packet %d, highest cost %d", w.largest, w.mostCost)
+	t.Logf("largest packet %d, highest cost %d", w.largest, w.mostCost())
 }
 
 func TestBadWire(t *testing.T) {
@@ -76,7 +78,7 @@ func TestBadWire(t *testing.T) {
 			if w.largest > 1232 {
 				t.Errorf("a packet of %d bytes", w.largest)
 			}
-			t.Logf("%d packets, largest %d, highest cost %d", w.packets, w.largest, w.mostCost)
+			t.Logf("%d packets, largest %d, highest cost %d", w.packets, w.largest, w.mostCost())
 		})
 	}
 }
@@ -102,6 +104,35 @@ func TestLongAbsence(t *testing.T) {
 	took := w.until("Bo has caught up", 60, func() bool { return len(b.from(a)) == len(want) })
 	w.expect(b, a, want)
 	t.Logf("caught up in %d seconds", took)
+}
+
+// A peer that never comes back must not stop the others.
+func TestFullOutbox(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t, 13)
+	a := w.node("Ana", "198.51.100.1:7000", nil).settings()
+	b := w.node("Bo", "198.51.100.2:7000", nil).settings()
+	c := w.node("Cy", "198.51.100.3:7000", nil).settings()
+	a.invites(b)
+	a.invites(c)
+	c.stop()
+	big := strings.Repeat("x", 60_000)
+	for range 75 {
+		a.says("Cy", big)
+	}
+	a.says("Cy", "one too many")
+	a.instance.mostCost = 0
+	a.says("", "still here")
+	w.expect(b, a, []string{"still here"})
+	if s := a.row("Cy").words(); !strings.Contains(s, "not kept") {
+		t.Errorf("the screen says %q", s)
+	}
+	a.save()
+	t.Logf("highest cost with a full outbox %d", a.instance.mostCost)
+	c.start()
+	w.until("Cy has caught up", 900, func() bool { return len(c.from(a)) >= 75 })
+	a.says("Cy", "back to normal")
+	w.until("the last one", 60, func() bool { return c.from(a)[len(c.from(a))-1] == "back to normal" })
 }
 
 // Both are hidden, and only the third can be reached.
@@ -428,12 +459,70 @@ func TestLargeMessages(t *testing.T) {
 		a.says("Bo", big)
 		took := w.until("the large message", 120, func() bool { return len(b.from(a)) == len(want) })
 		w.expect(b, a, want)
-		t.Logf("%s took %d seconds, highest cost %d", letter, took, w.mostCost)
+		t.Logf("%s took %d seconds, highest cost %d", letter, took, w.mostCost())
 	}
 	a.says("Bo", want[0]+"!!"+strings.Repeat(" ", 1500))
 	if !strings.Contains(a.banner(), "too large") {
 		t.Errorf("says %q", a.banner())
 	}
+}
+
+// Packets that overtake each other or get lost must not set off many more.
+func TestPacketCount(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		loss float64
+		most float64 // packets for each part, at least one there and one back
+	}{{0, 2.6}, {0.1, 3.5}} {
+		w := newWorld(t, 14)
+		a := w.node("Ana", "198.51.100.1:7000", nil).settings()
+		b := w.node("Bo", "198.51.100.2:7000", nil).settings()
+		a.invites(b)
+		w.loss, w.delay = c.loss, 60
+		before, start := w.packets, w.now
+		for range 5 {
+			a.says("Bo", strings.Repeat("x", 60_000))
+		}
+		w.until("all five", 120, func() bool { return len(b.from(a)) == 5 })
+		perPart := float64(w.packets-before) / (5 * 67)
+		t.Logf("losing %v: %.1f packets for each part, %.0f seconds", c.loss, perPart, float64(w.now-start)/1000)
+		if perPart > c.most {
+			t.Errorf("losing %v: %.1f packets for each part", c.loss, perPart)
+		}
+	}
+}
+
+// A peer may send the values that are hardest to read. They must never stop the app.
+func TestHardMessages(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t, 15)
+	a := w.node("Ana", "198.51.100.1:7000", nil).settings()
+	b := w.node("Bo", "198.51.100.2:7000", nil).settings()
+	a.invites(b)
+	many := func(n int, v core.Value) core.Value {
+		all := make([]core.Value, n)
+		for i := range all {
+			all[i] = v
+		}
+		return core.Tag(vList, list(all...))
+	}
+	deep := core.Value(textValue(""))
+	for range 6000 {
+		deep = core.Tag(vList, list(deep))
+	}
+	record := core.Tag(vRecord, list(core.Tag(0, core.Bytes(""), core.Tag(vInt, core.Int(0)))))
+	for what, v := range map[string]core.Value{
+		"numbers": many(11_000, core.Tag(vInt, core.Int(0))), "empty lists": many(11_000, core.Tag(vList, list())),
+		"records": many(4_000, record), "variants": many(5_000, variant("")), "depth": deep,
+	} {
+		b.instance.mostCost = 0
+		a.tell(variant("Peers.ToAll", v))
+		b.others = 0
+		w.until(what, 60, func() bool { return b.others == 1 })
+		t.Logf("%s: highest cost %d", what, b.instance.mostCost)
+	}
+	a.says("Bo", "fine")
+	w.expect(b, a, []string{"fine"})
 }
 
 func TestManyPeers(t *testing.T) {
@@ -455,5 +544,5 @@ func TestManyPeers(t *testing.T) {
 	for _, n := range others {
 		w.expect(n, a, []string{"everyone", "again"})
 	}
-	t.Logf("highest cost %d", w.mostCost)
+	t.Logf("highest cost %d", w.mostCost())
 }
