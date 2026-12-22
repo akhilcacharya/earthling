@@ -1,0 +1,755 @@
+module Network exposing (app)
+
+{-| Talks to peers. Another app sends to every peer with `Tell "network" value`,
+and gets what the same app on a peer sent as `Told "network" value`.
+
+A node is known by the hash of its first public key. Invitations are the only way
+in. Messages are numbered, kept until acknowledged, and handed on once, in order.
+-}
+
+import Noise
+
+
+type alias Model =
+    { secret : Bytes
+    , address : String
+    , accepting : String
+    , invitation : String
+    , tokens : List Bytes
+    , peers : List Peer
+    , problem : String
+    }
+
+
+type alias Peer =
+    { name : Bytes
+    , signKey : Bytes
+    , sealKey : Bytes
+    , address : String
+    , token : Bytes
+    , sentUpTo : Int
+    , outbox : List Letter
+    , received : Int
+    , tries : Int
+    , calls : List Call
+    , sessions : List Session
+    }
+
+
+{-| A numbered message: which app it is for, and what it says. -}
+type alias Letter =
+    { number : Int, channel : String, value : Value }
+
+
+{-| A handshake we started and have had no answer to. -}
+type alias Call =
+    { id : Bytes, started : Noise.Started }
+
+
+{-| Keys agreed with a peer. A session it started is used for sending only once
+something has come through it, as the first message could be an old copy.
+-}
+type alias Session =
+    { id : Bytes, keys : Noise.Keys, proven : Bool, used : Int, seen : Int }
+
+
+type Msg
+    = Begin
+    | AddressChanged String
+    | AcceptingChanged String
+    | InviteClicked
+    | AcceptClicked
+    | Arrived String Bytes
+    | Outgoing String Value
+    | Retry
+
+
+app : App Model Msg
+app =
+    { init = { secret = Bytes.empty, address = "", accepting = "", invitation = "", tokens = [], peers = [], problem = "" }
+    , incoming = incoming
+    , update = update
+    , view = view
+    , codec = codec
+    }
+
+
+incoming : Incoming -> Maybe Msg
+incoming event =
+    case event of
+        Started ->
+            Just Begin
+
+        Packet from bytes ->
+            Just (Arrived from bytes)
+
+        Told channel value ->
+            Just (Outgoing channel value)
+
+        Timer "retry" ->
+            Just Retry
+
+        _ ->
+            Nothing
+
+
+update : Context -> Msg -> Model -> ( Model, List Effect )
+update context msg model =
+    case msg of
+        Begin ->
+            ( { model | secret = context.random }, [] )
+
+        AddressChanged address ->
+            ( { model | address = address }, [] )
+
+        AcceptingChanged text ->
+            ( { model | accepting = text }, [] )
+
+        InviteClicked ->
+            let
+                token =
+                    Bytes.left 16 context.random
+            in
+            if String.trim model.address == "" then
+                ( { model | problem = "First say where others can reach this node, such as 203.0.113.5:7000." }, [] )
+
+            else
+                ( { model | tokens = List.take 20 (token :: model.tokens), invitation = writeInvitation model token, problem = "" }, [] )
+
+        AcceptClicked ->
+            case readInvitation (String.trim model.accepting) of
+                Nothing ->
+                    ( { model | problem = "That is not an invitation." }, [] )
+
+                Just peer ->
+                    if peer.name == nameOf model then
+                        ( { model | problem = "That invitation is your own." }, [] )
+
+                    else if List.any (\p -> p.name == peer.name) model.peers then
+                        ( { model | problem = "You already know this node.", accepting = "" }, [] )
+
+                    else
+                        send context { model | peers = model.peers ++ [ peer ], accepting = "", problem = "" }
+
+        Outgoing channel value ->
+            if Bytes.length (Value.toBytes value) > largest then
+                ( { model | problem = "A message from " ++ channel ++ " was too large to send." }, [] )
+
+            else
+                send context { model | peers = List.map (post channel value) model.peers }
+
+        Retry ->
+            send context { model | peers = List.map (\peer -> { peer | tries = peer.tries + 1 }) model.peers }
+
+        Arrived from bytes ->
+            arrive context from bytes model
+
+
+{-| The most bytes of messages in one packet. -}
+largest : Int
+largest =
+    30000
+
+
+post : String -> Value -> Peer -> Peer
+post channel value peer =
+    { peer
+        | sentUpTo = peer.sentUpTo + 1
+        , outbox = peer.outbox ++ [ { number = peer.sentUpTo + 1, channel = channel, value = value } ]
+    }
+
+
+
+-- IDENTITY
+
+
+{-| The key for sealing comes from the same secret as the key for signing. -}
+sealSecret : Model -> Bytes
+sealSecret model =
+    Hash.hmac model.secret (Bytes.fromString "earthling seal key")
+
+
+nameOf : Model -> Bytes
+nameOf model =
+    Hash.sha256 (Sign.public model.secret)
+
+
+{-| Signed to show that a sealing key belongs to a name. -}
+claim : Bytes -> Bytes
+claim sealKey =
+    Bytes.fromString "earthling peer" ++ sealKey
+
+
+{-| The first 32 bits of a name as four syllables, for people to read out. -}
+spoken : Bytes -> String
+spoken name =
+    let
+        pick n alphabet =
+            Bytes.slice n (n + 1) (Bytes.fromString alphabet)
+
+        syllable byte =
+            pick (byte // 16) "bdfghjklmnprstvz" ++ pick (modBy 4 (byte // 4)) "aeio" ++ pick (modBy 4 byte) "lnrs"
+    in
+    [ 0, 1, 2, 3 ]
+        |> List.map (\i -> Maybe.withDefault "" (Bytes.toString (syllable (Bytes.at i name))))
+        |> String.join "-"
+
+
+writeInvitation : Model -> Bytes -> String
+writeInvitation model token =
+    let
+        value =
+            VList
+                [ VBytes (Sign.public model.secret)
+                , VBytes (Seal.public (sealSecret model))
+                , VText (String.trim model.address)
+                , VBytes token
+                ]
+    in
+    "earthling:" ++ Bytes.toHex (Value.toBytes value)
+
+
+readInvitation : String -> Maybe Peer
+readInvitation link =
+    case String.split ":" link of
+        [ "earthling", hex ] ->
+            case Maybe.andThen Value.fromBytes (Bytes.fromHex hex) of
+                Just (VList [ VBytes signKey, VBytes sealKey, VText address, VBytes token ]) ->
+                    if Bytes.length sealKey == 32 && Bytes.length signKey == 32 then
+                        Just (newPeer signKey sealKey address token)
+
+                    else
+                        Nothing
+
+                _ ->
+                    Nothing
+
+        _ ->
+            Nothing
+
+
+newPeer : Bytes -> Bytes -> String -> Bytes -> Peer
+newPeer signKey sealKey address token =
+    { name = Hash.sha256 signKey
+    , signKey = signKey
+    , sealKey = sealKey
+    , address = address
+    , token = token
+    , sentUpTo = 0
+    , outbox = []
+    , received = 0
+    , tries = 0
+    , calls = []
+    , sessions = []
+    }
+
+
+
+-- SENDING
+
+
+prologue : Bytes
+prologue =
+    Bytes.fromString "earthling 1"
+
+
+{-| Send what is waiting for each peer, and try again later for any that has not
+answered.
+-}
+send : Context -> Model -> ( Model, List Effect )
+send context model =
+    let
+        each index peer =
+            sendTo context.random index model peer
+
+        sent =
+            List.indexedMap each model.peers
+
+        waiting =
+            List.any (\( peer, _ ) -> not (List.isEmpty peer.outbox) || List.isEmpty peer.sessions) sent
+    in
+    ( { model | peers = List.map Tuple.first sent }
+    , List.concatMap Tuple.second sent
+        ++ (if waiting then
+                [ SetTimer "retry" (Time.addSeconds 2 context.time) ]
+
+            else
+                []
+           )
+    )
+
+
+sendTo : Bytes -> Int -> Model -> Peer -> ( Peer, List Effect )
+sendTo random index model peer =
+    case List.filter .proven peer.sessions of
+        session :: _ ->
+            if peer.outbox == [] then
+                ( peer, [] )
+
+            else if modBy 5 (peer.tries + 1) == 0 then
+                -- Nothing has come back for a while, so agree on keys again too.
+                let
+                    ( calling, effects ) =
+                        call random index model peer
+
+                    ( so, more ) =
+                        letters session calling
+                in
+                ( so, effects ++ more )
+
+            else
+                letters session peer
+
+        [] ->
+            call random index model peer
+
+
+{-| Start a handshake. Its payload shows who we are, and the token that lets us in. -}
+call : Bytes -> Int -> Model -> Peer -> ( Peer, List Effect )
+call random index model peer =
+    let
+        own part =
+            Hash.hmac random (Bytes.fromString part ++ Bytes.fromInt 4 index)
+
+        id =
+            Bytes.left 8 (own "id")
+
+        payload =
+            Value.toBytes (VList [ VBytes (Sign.public model.secret), VBytes (Sign.sign model.secret (claim (Seal.public (sealSecret model)))), VBytes peer.token ])
+    in
+    case Noise.begin prologue (own "key") (sealSecret model) peer.sealKey payload of
+        Just ( message, started ) ->
+            ( { peer | calls = List.take 3 ({ id = id, started = started } :: peer.calls) }
+            , [ SendPacket peer.address (Bytes.fromInt 1 1 ++ id ++ message) ]
+            )
+
+        Nothing ->
+            ( peer, [] )
+
+
+{-| As many waiting messages as fit in one packet, and how far we have received. An
+empty packet still tells the peer that much.
+-}
+letters : Session -> Peer -> ( Peer, List Effect )
+letters session peer =
+    let
+        write letter =
+            VList [ VInt letter.number, VText letter.channel, letter.value ]
+
+        fit left room =
+            case left of
+                [] ->
+                    []
+
+                letter :: rest ->
+                    let
+                        after =
+                            room - Bytes.length (Value.toBytes (write letter))
+                    in
+                    if after < 0 then
+                        []
+
+                    else
+                        write letter :: fit rest after
+
+        plain =
+            Value.toBytes (VList [ VInt peer.received, VList (fit peer.outbox (largest + 1000)) ])
+
+        head =
+            Bytes.fromInt 1 3 ++ session.id ++ Bytes.fromInt 8 session.used
+
+        packet =
+            head ++ Seal.seal session.keys.send session.used head plain
+
+        count one =
+            if one.id == session.id then
+                { one | used = one.used + 1 }
+
+            else
+                one
+    in
+    ( { peer | sessions = List.map count peer.sessions }, [ SendPacket peer.address packet ] )
+
+
+
+-- RECEIVING
+
+
+{-| A packet may come from anyone, so anything that does not check out is dropped
+without a word.
+-}
+arrive : Context -> String -> Bytes -> Model -> ( Model, List Effect )
+arrive context from bytes model =
+    let
+        id =
+            Bytes.slice 1 9 bytes
+
+        rest =
+            Bytes.dropLeft 9 bytes
+
+        drop =
+            ( model, [] )
+    in
+    case Bytes.at 0 bytes of
+        1 ->
+            Maybe.withDefault drop (called context from id rest model)
+
+        2 ->
+            case List.filter (\peer -> List.any (\c -> c.id == id) peer.calls) model.peers of
+                peer :: _ ->
+                    Maybe.withDefault drop (answered context from id rest peer model)
+
+                [] ->
+                    drop
+
+        3 ->
+            case List.filter (\peer -> List.any (\s -> s.id == id) peer.sessions) model.peers of
+                peer :: _ ->
+                    Maybe.withDefault drop (letterCame context from id bytes peer model)
+
+                [] ->
+                    drop
+
+        _ ->
+            drop
+
+
+replace : Peer -> Model -> Model
+replace peer model =
+    { model
+        | peers =
+            List.map
+                (\p ->
+                    if p.name == peer.name then
+                        peer
+
+                    else
+                        p
+                )
+                model.peers
+    }
+
+
+{-| Keep the newest few of each kind apart, so that old copies of a first message,
+sent again by a stranger, cannot push out a session that works.
+-}
+withSession : Session -> Peer -> Peer
+withSession session peer =
+    let
+        ( proven, others ) =
+            List.partition .proven (session :: peer.sessions)
+    in
+    { peer | sessions = List.take 2 proven ++ List.take 2 others }
+
+
+{-| Someone started a handshake. Let them in only if we know them, or if they hold
+a token from one of our invitations.
+-}
+called : Context -> String -> Bytes -> Bytes -> Model -> Maybe ( Model, List Effect )
+called context from id message model =
+    Noise.receive prologue (sealSecret model) message
+        |> Maybe.andThen
+            (\theirs ->
+                case Value.fromBytes theirs.payload of
+                    Just (VList [ VBytes signKey, VBytes proof, VBytes token ]) ->
+                        let
+                            name =
+                                Hash.sha256 signKey
+
+                            known =
+                                List.filter (\p -> p.name == name && p.sealKey == theirs.static) model.peers
+
+                            invited =
+                                List.member token model.tokens && not (List.any (\p -> p.name == name) model.peers)
+
+                            admit peer peers tokens =
+                                Noise.answer theirs context.random Bytes.empty
+                                    |> Maybe.map
+                                        (\( reply, keys ) ->
+                                            ( replace
+                                                (withSession { id = id, keys = keys, proven = False, used = 0, seen = -1 } peer)
+                                                { model | peers = peers, tokens = tokens }
+                                            , [ SendPacket from (Bytes.fromInt 1 2 ++ id ++ reply) ]
+                                            )
+                                        )
+                        in
+                        if not (Sign.verify signKey (claim theirs.static) proof) || name == nameOf model then
+                            Nothing
+
+                        else
+                            case known of
+                                peer :: _ ->
+                                    admit peer model.peers model.tokens
+
+                                [] ->
+                                    if invited then
+                                        let
+                                            peer =
+                                                newPeer signKey theirs.static from Bytes.empty
+                                        in
+                                        admit peer (model.peers ++ [ peer ]) (List.filter (\t -> t /= token) model.tokens)
+
+                                    else
+                                        Nothing
+
+                    _ ->
+                        Nothing
+            )
+
+
+{-| The answer to a handshake we started. Send something at once, which proves the
+session to the other side.
+-}
+answered : Context -> String -> Bytes -> Bytes -> Peer -> Model -> Maybe ( Model, List Effect )
+answered context from id message peer model =
+    List.head (List.filter (\c -> c.id == id) peer.calls)
+        |> Maybe.andThen (\c -> Noise.finish c.started (sealSecret model) message)
+        |> Maybe.map
+            (\( _, keys ) ->
+                let
+                    session =
+                        { id = id, keys = keys, proven = True, used = 0, seen = -1 }
+
+                    ( ready, effects ) =
+                        letters session (withSession session { peer | calls = [], token = Bytes.empty, address = from, tries = 0 })
+                in
+                ( replace ready model, effects ++ again context ready )
+            )
+
+
+again : Context -> Peer -> List Effect
+again context peer =
+    if List.isEmpty peer.outbox then
+        []
+
+    else
+        [ SetTimer "retry" (Time.addSeconds 2 context.time) ]
+
+
+letterCame : Context -> String -> Bytes -> Bytes -> Peer -> Model -> Maybe ( Model, List Effect )
+letterCame context from id packet peer model =
+    let
+        head =
+            Bytes.left 17 packet
+
+        number =
+            Bytes.toInt (Bytes.slice 9 17 packet)
+
+        open session =
+            if number <= session.seen then
+                Nothing
+
+            else
+                Seal.open session.keys.receive number head (Bytes.dropLeft 17 packet)
+                    |> Maybe.andThen Value.fromBytes
+    in
+    List.head (List.filter (\s -> s.id == id) peer.sessions)
+        |> Maybe.andThen (\session -> Maybe.map (Tuple.pair session) (open session))
+        |> Maybe.andThen
+            (\( session, value ) ->
+                case value of
+                    VList [ VInt acknowledged, VList came ] ->
+                        let
+                            others =
+                                List.filter (\s -> s.id /= id) peer.sessions
+
+                            left =
+                                List.filter (\letter -> letter.number > acknowledged) peer.outbox
+
+                            moved =
+                                List.length left < List.length peer.outbox
+
+                            heard =
+                                { peer
+                                    | sessions = { session | proven = True, seen = number } :: others
+                                    , address = from
+                                    , outbox = left
+                                    , tries =
+                                        if moved then
+                                            0
+
+                                        else
+                                            peer.tries
+                                }
+
+                            ( received, tells ) =
+                                deliver came heard.received []
+
+                            next =
+                                { heard | received = received }
+
+                            -- Answer anything that had messages, and go on if there is more to send.
+                            ( done, effects ) =
+                                if not (List.isEmpty came) || (moved && not (List.isEmpty left)) then
+                                    letters { session | proven = True, seen = number } next
+
+                                else
+                                    ( next, [] )
+                        in
+                        Just ( replace done model, tells ++ effects ++ again context done )
+
+                    _ ->
+                        Nothing
+            )
+
+
+{-| Hand on the messages that come next in order. The rest are repeats, or came too
+soon and will be sent again.
+-}
+deliver : List Value -> Int -> List Effect -> ( Int, List Effect )
+deliver came received tells =
+    case came of
+        [] ->
+            ( received, List.reverse tells )
+
+        (VList [ VInt number, VText channel, value ]) :: rest ->
+            if number == received + 1 && List.length tells < 5 then
+                deliver rest number (Tell channel value :: tells)
+
+            else
+                deliver rest received tells
+
+        _ :: rest ->
+            deliver rest received tells
+
+
+
+-- SCREEN
+
+
+view : Model -> Html Msg
+view model =
+    Html.div []
+        [ Html.h1 [] [ Html.text "Network" ]
+        , Html.p [ Html.class "quiet" ] [ Html.text "This node is ", Html.strong [] [ Html.text (spoken (nameOf model)) ] ]
+        , Html.p [ Html.class "banner" ] [ Html.text model.problem ]
+        , Html.h2 [] [ Html.text "Invite a node" ]
+        , Html.section [ Html.class "sign" ]
+            [ Html.input [ Html.placeholder "Address others can reach this node at", Html.value model.address, Html.onInput AddressChanged ] []
+            , Html.button [ Html.class "main", Html.onClick InviteClicked ] [ Html.text "Make an invitation" ]
+            ]
+        , if model.invitation == "" then
+            Html.none
+
+          else
+            Html.code [ Html.class "invite" ] [ Html.text model.invitation ]
+        , Html.h2 [] [ Html.text "Accept an invitation" ]
+        , Html.section [ Html.class "sign" ]
+            [ Html.input [ Html.placeholder "Paste an invitation", Html.value model.accepting, Html.onInput AcceptingChanged ] []
+            , Html.button [ Html.class "main", Html.onClick AcceptClicked ] [ Html.text "Accept" ]
+            ]
+        , Html.h2 [] [ Html.text "Peers" ]
+        , if List.isEmpty model.peers then
+            Html.p [ Html.class "quiet" ] [ Html.text "None yet." ]
+
+          else
+            Html.ul [ Html.class "peers" ] (List.map viewPeer model.peers)
+        ]
+
+
+viewPeer : Peer -> Html Msg
+viewPeer peer =
+    let
+        state =
+            if List.isEmpty peer.sessions then
+                "calling…"
+
+            else if List.isEmpty peer.outbox then
+                "up to date"
+
+            else
+                String.fromInt (List.length peer.outbox) ++ " waiting"
+    in
+    Html.li []
+        [ Html.strong [] [ Html.text (spoken peer.name) ]
+        , Html.span [ Html.class "said" ] [ Html.text state ]
+        , Html.small [] [ Html.text (String.fromInt peer.sentUpTo ++ " sent · " ++ String.fromInt peer.received ++ " received") ]
+        ]
+
+
+
+-- CODECS
+
+
+codec : Codec Model
+codec =
+    Codec.record Model
+        |> Codec.field "secret" .secret Codec.bytes
+        |> Codec.field "address" .address Codec.string
+        |> Codec.field "accepting" .accepting Codec.string
+        |> Codec.field "invitation" .invitation Codec.string
+        |> Codec.field "tokens" .tokens (Codec.list Codec.bytes)
+        |> Codec.field "peers" .peers (Codec.list peerCodec)
+        |> Codec.field "problem" .problem Codec.string
+        |> Codec.done
+
+
+peerCodec : Codec Peer
+peerCodec =
+    Codec.record Peer
+        |> Codec.field "name" .name Codec.bytes
+        |> Codec.field "signKey" .signKey Codec.bytes
+        |> Codec.field "sealKey" .sealKey Codec.bytes
+        |> Codec.field "address" .address Codec.string
+        |> Codec.field "token" .token Codec.bytes
+        |> Codec.field "sentUpTo" .sentUpTo Codec.int
+        |> Codec.field "outbox" .outbox (Codec.list letterCodec)
+        |> Codec.field "received" .received Codec.int
+        |> Codec.field "tries" .tries Codec.int
+        |> Codec.field "calls" .calls (Codec.list callCodec)
+        |> Codec.field "sessions" .sessions (Codec.list sessionCodec)
+        |> Codec.done
+
+
+letterCodec : Codec Letter
+letterCodec =
+    Codec.record Letter
+        |> Codec.field "number" .number Codec.int
+        |> Codec.field "channel" .channel Codec.string
+        |> Codec.field "value" .value Codec.value
+        |> Codec.done
+
+
+callCodec : Codec Call
+callCodec =
+    Codec.record Call
+        |> Codec.field "id" .id Codec.bytes
+        |> Codec.field "started" .started startedCodec
+        |> Codec.done
+
+
+startedCodec : Codec Noise.Started
+startedCodec =
+    Codec.record Noise.Started
+        |> Codec.field "sym" .sym symCodec
+        |> Codec.field "ephemeral" .ephemeral Codec.bytes
+        |> Codec.done
+
+
+symCodec : Codec Noise.Sym
+symCodec =
+    Codec.record Noise.Sym
+        |> Codec.field "chain" .chain Codec.bytes
+        |> Codec.field "hash" .hash Codec.bytes
+        |> Codec.field "key" .key Codec.bytes
+        |> Codec.field "used" .used Codec.int
+        |> Codec.done
+
+
+sessionCodec : Codec Session
+sessionCodec =
+    Codec.record Session
+        |> Codec.field "id" .id Codec.bytes
+        |> Codec.field "keys" .keys keysCodec
+        |> Codec.field "proven" .proven Codec.bool
+        |> Codec.field "used" .used Codec.int
+        |> Codec.field "seen" .seen Codec.int
+        |> Codec.done
+
+
+keysCodec : Codec Noise.Keys
+keysCodec =
+    Codec.record Noise.Keys
+        |> Codec.field "send" .send Codec.bytes
+        |> Codec.field "receive" .receive Codec.bytes
+        |> Codec.done

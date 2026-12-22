@@ -1,0 +1,182 @@
+module Noise exposing (Keys, Started, Sym, answer, begin, finish, receive)
+
+{-| The handshake Noise_IK_25519_ChaChaPoly_SHA256, exactly as published at
+noiseprotocol.org. The initiator knows the responder's public key beforehand; the
+responder learns the initiator's from the first message.
+
+Every secret is 32 random bytes, and an ephemeral one is used only once.
+-}
+
+
+{-| A handshake part way through: the chaining key, the hash of everything so far,
+and the current key with how often it has been used.
+-}
+type alias Sym =
+    { chain : Bytes, hash : Bytes, key : Bytes, used : Int }
+
+
+type alias Keys =
+    { send : Bytes, receive : Bytes }
+
+
+{-| What the initiator must remember until the answer comes. -}
+type alias Started =
+    { sym : Sym, ephemeral : Bytes }
+
+
+protocol : Bytes
+protocol =
+    -- Exactly 32 bytes long, so it is used without hashing.
+    Bytes.fromString "Noise_IK_25519_ChaChaPoly_SHA256"
+
+
+initial : Bytes -> Bytes -> Sym
+initial prologue responder =
+    { chain = protocol, hash = protocol, key = Bytes.empty, used = 0 }
+        |> mixHash prologue
+        |> mixHash responder
+
+
+mixHash : Bytes -> Sym -> Sym
+mixHash data sym =
+    { sym | hash = Hash.sha256 (sym.hash ++ data) }
+
+
+{-| Mix in the secret two keys share. -}
+mixKey : Bytes -> Bytes -> Sym -> Maybe Sym
+mixKey secret public sym =
+    Seal.shared secret public
+        |> Maybe.map
+            (\both ->
+                let
+                    ( chain, key ) =
+                        Hash.derive sym.chain both
+                in
+                { sym | chain = chain, key = key, used = 0 }
+            )
+
+
+encrypt : Bytes -> Sym -> ( Bytes, Sym )
+encrypt plain sym =
+    let
+        sealed =
+            Seal.seal sym.key sym.used sym.hash plain
+    in
+    ( sealed, mixHash sealed { sym | used = sym.used + 1 } )
+
+
+decrypt : Bytes -> Sym -> Maybe ( Bytes, Sym )
+decrypt sealed sym =
+    Seal.open sym.key sym.used sym.hash sealed
+        |> Maybe.map (\plain -> ( plain, mixHash sealed { sym | used = sym.used + 1 } ))
+
+
+{-| The first message: -> e, es, s, ss. Takes the prologue, an ephemeral secret,
+the initiator's own secret, the responder's public key and a payload.
+-}
+begin : Bytes -> Bytes -> Bytes -> Bytes -> Bytes -> Maybe ( Bytes, Started )
+begin prologue ephemeral static responder payload =
+    let
+        public =
+            Seal.public ephemeral
+    in
+    initial prologue responder
+        |> mixHash public
+        |> mixKey ephemeral responder
+        |> Maybe.andThen
+            (\one ->
+                let
+                    ( sealedStatic, two ) =
+                        encrypt (Seal.public static) one
+                in
+                mixKey static responder two
+                    |> Maybe.map
+                        (\three ->
+                            let
+                                ( sealedPayload, four ) =
+                                    encrypt payload three
+                            in
+                            ( public ++ sealedStatic ++ sealedPayload, { sym = four, ephemeral = ephemeral } )
+                        )
+            )
+
+
+{-| Read the first message. Gives the initiator's ephemeral and lasting public
+keys, the payload, and what `answer` needs. Nobody has been let in yet: the caller
+must decide whether it knows the lasting key.
+-}
+receive : Bytes -> Bytes -> Bytes -> Maybe { sym : Sym, ephemeral : Bytes, static : Bytes, payload : Bytes }
+receive prologue static message =
+    let
+        ephemeral =
+            Bytes.left 32 message
+    in
+    if Bytes.length message < 96 then
+        Nothing
+
+    else
+        initial prologue (Seal.public static)
+            |> mixHash ephemeral
+            |> mixKey static ephemeral
+            |> Maybe.andThen (decrypt (Bytes.slice 32 80 message))
+            |> Maybe.andThen
+                (\( theirs, two ) ->
+                    mixKey static theirs two
+                        |> Maybe.andThen (decrypt (Bytes.dropLeft 80 message))
+                        |> Maybe.map
+                            (\( payload, four ) ->
+                                { sym = four, ephemeral = ephemeral, static = theirs, payload = payload }
+                            )
+                )
+
+
+{-| The second message: <- e, ee, se. Takes what `receive` gave, a new ephemeral
+secret and a payload. Gives the message and the keys for what follows.
+-}
+answer : { sym : Sym, ephemeral : Bytes, static : Bytes, payload : Bytes } -> Bytes -> Bytes -> Maybe ( Bytes, Keys )
+answer theirs ephemeral payload =
+    let
+        public =
+            Seal.public ephemeral
+    in
+    mixHash public theirs.sym
+        |> mixKey ephemeral theirs.ephemeral
+        |> Maybe.andThen (mixKey ephemeral theirs.static)
+        |> Maybe.map
+            (\sym ->
+                let
+                    ( sealed, end ) =
+                        encrypt payload sym
+
+                    ( first, second ) =
+                        Hash.derive end.chain Bytes.empty
+                in
+                ( public ++ sealed, { send = second, receive = first } )
+            )
+
+
+{-| Read the second message. Takes what `begin` gave and the initiator's own
+secret. Gives the payload and the keys.
+-}
+finish : Started -> Bytes -> Bytes -> Maybe ( Bytes, Keys )
+finish started static message =
+    let
+        ephemeral =
+            Bytes.left 32 message
+    in
+    if Bytes.length message < 48 then
+        Nothing
+
+    else
+        mixHash ephemeral started.sym
+            |> mixKey started.ephemeral ephemeral
+            |> Maybe.andThen (mixKey static ephemeral)
+            |> Maybe.andThen (decrypt (Bytes.dropLeft 32 message))
+            |> Maybe.map
+                (\( payload, end ) ->
+                    let
+                        ( first, second ) =
+                            Hash.derive end.chain Bytes.empty
+                    in
+                    ( payload, { send = first, receive = second } )
+                )

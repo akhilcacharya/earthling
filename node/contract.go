@@ -1,0 +1,298 @@
+package node
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/big"
+	"slices"
+	"strings"
+
+	"github.com/akhilcacharya/earthling/core"
+)
+
+// This file is the Go side of std/Driver.earth and the types it uses. Variants
+// have tags in the order they are written there, and records have their fields in
+// order of name.
+
+const (
+	bodyCreated = iota
+	bodyBooted
+	bodyTimerFired
+	bodyWebRequest
+	bodySocketOpened
+	bodySocketMessage
+	bodySocketClosed
+	bodyFetchDone
+	bodyPeerBytes
+	bodyConsoleLine
+	bodyCommanded
+)
+
+const (
+	effectSetTimer = iota
+	effectCancelTimer
+	effectWebResponse
+	effectSocketSend
+	effectSocketClose
+	effectFetch
+	effectSendBytes
+	effectPrint
+	effectCommandDone
+)
+
+func body(tag uint32, fields ...core.Value) core.Value { return core.Tag(tag, fields...) }
+
+func eventValue(number, time int64, random []byte, body core.Value) core.Value {
+	return core.Tag(0, body, core.Int(number), core.Bytes(random), core.Int(time))
+}
+
+func listValue(items ...core.Value) core.Value {
+	list := core.Tag(0)
+	for _, item := range slices.Backward(items) {
+		list = core.Tag(1, item, list)
+	}
+	return list
+}
+
+func ok(v core.Value) core.Value  { return core.Tag(0, v) }
+func bad(v core.Value) core.Value { return core.Tag(1, v) }
+
+type header struct{ name, value string }
+
+func headersValue(hs []header) core.Value {
+	var items []core.Value
+	for _, h := range hs {
+		items = append(items, core.Tag(0, core.Bytes(clean(h.name)), core.Bytes(clean(h.value))))
+	}
+	return listValue(items...)
+}
+
+type webRequest struct {
+	method, url string
+	headers     []header
+	body        []byte
+}
+
+func (r webRequest) value() core.Value {
+	return core.Tag(0, core.Bytes(r.body), headersValue(r.headers), core.Bytes(clean(r.method)), core.Bytes(clean(r.url)))
+}
+
+type webResponse struct {
+	status  int
+	headers []header
+	text    string
+}
+
+func (r webResponse) value() core.Value {
+	return core.Tag(0, headersValue(r.headers), core.Int(int64(r.status)), core.Bytes(clean(r.text)))
+}
+
+// clean makes sure text is valid UTF-8, as the language takes for granted.
+func clean(s string) string { return strings.ToValidUTF8(s, "\uFFFD") }
+
+// reader takes values apart. The first thing out of place is kept as err.
+type reader struct{ err error }
+
+func (r *reader) fail(what string, v core.Value) {
+	if r.err == nil {
+		r.err = fmt.Errorf("expected %s, found %s", what, core.Show(v))
+	}
+}
+
+func (r *reader) tagged(v core.Value, fields int) []core.Value {
+	if t, ok := v.(*core.Tagged); ok && len(t.Fields) == fields {
+		return t.Fields
+	}
+	r.fail(fmt.Sprintf("%d fields", fields), v)
+	return make([]core.Value, fields)
+}
+
+func (r *reader) int(v core.Value) int64 {
+	if n, ok := v.(core.Number); ok && n.Int.IsInt64() {
+		return n.Int.Int64()
+	}
+	r.fail("a small number", v)
+	return 0
+}
+
+func (r *reader) text(v core.Value) string {
+	if b, ok := v.(core.Bytes); ok {
+		return string(b)
+	}
+	r.fail("text", v)
+	return ""
+}
+
+func (r *reader) list(v core.Value) []core.Value {
+	var out []core.Value
+	for {
+		t, ok := v.(*core.Tagged)
+		switch {
+		case ok && t.Tag == 0 && len(t.Fields) == 0:
+			return out
+		case ok && t.Tag == 1 && len(t.Fields) == 2:
+			out = append(out, t.Fields[0])
+			v = t.Fields[1]
+		default:
+			r.fail("a list", v)
+			return out
+		}
+	}
+}
+
+func (r *reader) headers(v core.Value) []header {
+	var hs []header
+	for _, h := range r.list(v) {
+		pair := r.tagged(h, 2)
+		hs = append(hs, header{r.text(pair[0]), r.text(pair[1])})
+	}
+	return hs
+}
+
+func (r *reader) request(v core.Value) webRequest {
+	f := r.tagged(v, 4)
+	return webRequest{r.text(f[2]), r.text(f[3]), r.headers(f[1]), []byte(r.text(f[0]))}
+}
+
+func (r *reader) response(v core.Value) webResponse {
+	f := r.tagged(v, 3)
+	return webResponse{int(r.int(f[1])), r.headers(f[0]), r.text(f[2])}
+}
+
+// json turns a Value from std/Value.earth into JSON, the same way that
+// std/Json.earth does.
+func (r *reader) json(v core.Value) any {
+	t, isTagged := v.(*core.Tagged)
+	if !isTagged || len(t.Fields) == 0 {
+		r.fail("a Value", v)
+		return nil
+	}
+	list := func(v core.Value) []any {
+		out := []any{}
+		for _, item := range r.list(v) {
+			out = append(out, r.json(item))
+		}
+		return out
+	}
+	switch t.Tag {
+	case 0:
+		if n, ok := t.Fields[0].(core.Number); ok {
+			return json.Number(n.Int.String())
+		}
+	case 1:
+		return fmt.Sprintf("%x", r.text(t.Fields[0]))
+	case 2:
+		return r.text(t.Fields[0])
+	case 3:
+		return list(t.Fields[0])
+	case 4:
+		out := map[string]any{}
+		for _, f := range r.list(t.Fields[0]) {
+			pair := r.tagged(f, 2)
+			out[r.text(pair[0])] = r.json(pair[1])
+		}
+		return out
+	case 5:
+		if len(t.Fields) != 2 {
+			break
+		}
+		name, args := r.text(t.Fields[0]), list(t.Fields[1])
+		switch {
+		case name == "True" && len(args) == 0:
+			return true
+		case name == "False" && len(args) == 0:
+			return false
+		case name == "Nothing" && len(args) == 0:
+			return nil
+		case name == "Just" && len(args) == 1:
+			return args[0]
+		}
+		return append([]any{name}, args...)
+	}
+	r.fail("a Value", v)
+	return nil
+}
+
+// valueFromJSON is the way back. Numbers must be whole.
+func valueFromJSON(data []byte) (core.Value, error) {
+	d := json.NewDecoder(bytes.NewReader(data))
+	d.UseNumber()
+	var in any
+	if err := d.Decode(&in); err != nil {
+		return nil, err
+	}
+	return fromJSON(in, 0)
+}
+
+func fromJSON(in any, depth int) (core.Value, error) {
+	if depth > 100 {
+		return nil, errors.New("this JSON nests too deep")
+	}
+	switch in := in.(type) {
+	case nil:
+		return core.Tag(5, core.Bytes("Nothing"), listValue()), nil
+	case bool:
+		name := "False"
+		if in {
+			name = "True"
+		}
+		return core.Tag(5, core.Bytes(name), listValue()), nil
+	case json.Number:
+		n, ok := new(big.Int).SetString(in.String(), 10)
+		if !ok {
+			return nil, fmt.Errorf("%s is not a whole number", in)
+		}
+		return core.Tag(0, core.Number{Int: n}), nil
+	case string:
+		return core.Tag(2, core.Bytes(clean(in))), nil
+	case []any:
+		var items []core.Value
+		for _, item := range in {
+			v, err := fromJSON(item, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			items = append(items, v)
+		}
+		return core.Tag(3, listValue(items...)), nil
+	case map[string]any:
+		var names []string
+		for name := range in {
+			names = append(names, name)
+		}
+		slices.Sort(names)
+		var fields []core.Value
+		for _, name := range names {
+			v, err := fromJSON(in[name], depth+1)
+			if err != nil {
+				return nil, err
+			}
+			fields = append(fields, core.Tag(0, core.Bytes(clean(name)), v))
+		}
+		return core.Tag(4, listValue(fields...)), nil
+	}
+	return nil, fmt.Errorf("unexpected JSON %T", in)
+}
+
+// grantValue reads a grant as written on the command line, such as
+// "WebFetch localhost,example.com" or "Talk network".
+func grantValue(s string) (core.Value, error) {
+	name, arg, has := strings.Cut(s, " ")
+	simple := map[string]uint32{"Timers": 0, "WebServe": 1, "PeerLink": 3, "Console": 4, "Admin": 6}
+	if tag, ok := simple[name]; ok && !has {
+		return core.Tag(tag), nil
+	}
+	switch {
+	case name == "WebFetch" && has:
+		var hosts []core.Value
+		for _, h := range strings.Split(arg, ",") {
+			hosts = append(hosts, core.Bytes(strings.TrimSpace(h)))
+		}
+		return core.Tag(2, listValue(hosts...)), nil
+	case name == "Talk" && has:
+		return core.Tag(5, core.Bytes(arg)), nil
+	}
+	return nil, fmt.Errorf("there is no grant %q. Use Timers, WebServe, \"WebFetch host,host\", PeerLink, Console, \"Talk app\" or Admin", s)
+}

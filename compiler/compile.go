@@ -23,7 +23,9 @@ type Program struct {
 	Types       map[string]string
 	// Stamps say which of the types a package can stand for a definition has.
 	Stamps map[string]string
-	Boxes  map[core.Hash][]byte
+	// Exposed are the names other modules may use.
+	Exposed map[string]bool
+	Boxes   map[core.Hash][]byte
 }
 
 // Compile compiles a module that imports only the standard library. A mistake in
@@ -82,7 +84,7 @@ func compile(src string, read func(string) (string, bool), budget int64, isStd b
 			g.define(m.values)
 		}()
 	}
-	p = &Program{Name: root.name, Boxes: g.ev.New, Types: map[string]string{}, Definitions: map[string]core.Box{}, Stamps: map[string]string{}}
+	p = &Program{Name: root.name, Exposed: root.exported.values, Boxes: g.ev.New, Types: map[string]string{}, Definitions: map[string]core.Box{}, Stamps: map[string]string{}}
 	for _, d := range root.values {
 		name := short(d.name)
 		p.Definitions[name] = g.done[d.name]

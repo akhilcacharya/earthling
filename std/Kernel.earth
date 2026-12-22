@@ -558,7 +558,7 @@ socketMessage event id value progress =
                         work event [ Click name handler words ] progress
 
                     else
-                        sendScreen [ id ] name app [ ( "stale", VVariant "True" [] ) ] progress
+                        sendScreen [ id ] name app [ ( "stale", VInt version ) ] progress
 
                 _ ->
                     progress
@@ -616,7 +616,7 @@ sendScreen watchers name app extra progress =
                     VText ("The screen of " ++ name ++ " " ++ failure reason ++ ".")
 
         message =
-            VRecord ([ ( "app", VText name ), ( "version", VInt app.version ), ( "view", screen ) ] ++ extra)
+            VRecord ([ ( "app", VText name ), ( "version", VInt app.version ), ( "failures", VInt app.failures ), ( "view", screen ) ] ++ extra)
     in
     List.foldl (\id so -> emit (Driver.SocketSend id message) so) progress watchers
 
@@ -651,7 +651,7 @@ perform event command progress =
                     Just app ->
                         let
                             installed =
-                                { running = App.run (anyApp app) app.init
+                                { running = App.run (anyApp app) (Box.get app).init
                                 , grants = grants
                                 , package = box
                                 , failures = 0
@@ -733,7 +733,7 @@ perform event command progress =
 {-| Packages lose the types of their apps, so give every one the same. Nothing but
 the app's own functions ever looks inside its model.
 -}
-anyApp : App Unknown Unknown -> App Unknown Unknown
+anyApp : Box (App Unknown Unknown) -> Box (App Unknown Unknown)
 anyApp app =
     app
 
@@ -764,7 +764,7 @@ loadApp : Int -> SavedApp -> Result String Installed
 loadApp budget saved =
     let
         load app =
-            Core.attempt (budget // 4) (\_ -> app.codec.decode saved.model)
+            Core.attempt (budget // 4) (\_ -> (Box.get (anyApp app)).codec.decode saved.model)
                 |> Result.mapError (\reason -> saved.name ++ " " ++ failure reason ++ " while loading. Nothing was changed.")
                 |> Result.andThen identity
                 |> Result.mapError (\why -> "The new version of " ++ saved.name ++ " cannot read the saved data: " ++ why ++ ". Nothing was changed.")
@@ -808,7 +808,7 @@ replaceKernel state id box =
                     Dict.toList state.apps
                         |> List.map (\( name, app ) -> saveApp share name app)
                         |> Result.combine
-                        |> Result.andThen (\apps -> (asKernel new).restore (saved apps))
+                        |> Result.andThen (\apps -> (asKernel (Box.get new)).restore (saved apps))
     in
     case Core.attempt (state.budget - state.budget // 20) next of
         Ok (Ok new) ->

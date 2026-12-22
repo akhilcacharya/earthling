@@ -1,0 +1,255 @@
+module Guestbook exposing (app)
+
+{-| Version 3, which is broken on purpose: its codec insists on a `mood` that no
+saved entry has, so the kernel must refuse it and keep version 2 running.
+-}
+
+
+type alias Entry =
+    { id : Bytes, name : String, text : String, at : Time, pinned : Bool, mood : String }
+
+
+{-| `recent` holds the newest entries and `pinned` the pinned ones, so that a screen
+need not search all of them.
+-}
+type alias Model =
+    { entries : BigDict Bytes Entry
+    , recent : List Entry
+    , pinned : List Entry
+    , count : Int
+    , name : String
+    , text : String
+    , banner : String
+    }
+
+
+type Msg
+    = NameChanged String
+    | TextChanged String
+    | SignClicked
+    | PeerSigned Entry
+    | Tick
+    | BannerFetched (Result FetchError Response)
+    | ListRequested Id
+    | AllRequested Id
+    | PinClicked Entry
+    | ForbiddenClicked
+    | CrashClicked
+    | SpinClicked
+
+
+app : App Model Msg
+app =
+    { init = { entries = BigDict.empty, recent = [], pinned = [], count = 0, name = "", text = "", banner = "" }
+    , incoming = incoming
+    , update = update
+    , view = view
+    , codec = codec
+    }
+
+
+incoming : Incoming -> Maybe Msg
+incoming event =
+    case event of
+        Started ->
+            Just Tick
+
+        Timer "tick" ->
+            Just Tick
+
+        Fetched "banner" result ->
+            Just (BannerFetched result)
+
+        Web id request ->
+            if List.member "all" (String.split "/" request.url) then
+                Just (AllRequested id)
+
+            else
+                Just (ListRequested id)
+
+        Told "network" value ->
+            Result.toMaybe (entryCodec.decode value)
+                |> Maybe.map PeerSigned
+
+        _ ->
+            Nothing
+
+
+update : Context -> Msg -> Model -> ( Model, List Effect )
+update context msg model =
+    case msg of
+        NameChanged name ->
+            ( { model | name = name }, [] )
+
+        TextChanged text ->
+            ( { model | text = text }, [] )
+
+        SignClicked ->
+            let
+                entry =
+                    { id = Bytes.left 8 context.random
+                    , name = model.name
+                    , text = model.text
+                    , at = context.time
+                    , pinned = False
+                    , mood = "happy"
+                    }
+            in
+            ( add entry { model | text = "" }
+            , [ Tell "network" (entryCodec.encode entry) ]
+            )
+
+        PeerSigned entry ->
+            ( add { entry | pinned = False } model, [] )
+
+        Tick ->
+            ( model
+            , [ SetTimer "tick" (Time.addSeconds 60 context.time)
+              , Fetch "banner" (Http.get "http://localhost:9000/banner")
+              ]
+            )
+
+        BannerFetched (Ok response) ->
+            ( { model | banner = response.text }, [] )
+
+        BannerFetched (Err _) ->
+            ( model, [] )
+
+        ListRequested id ->
+            ( model, [ Respond id (Http.json (latest 20 model)) ] )
+
+        AllRequested id ->
+            ( model, [ Respond id (Http.json (VList (List.map (\( _, entry ) -> entryCodec.encode entry) (BigDict.toList model.entries)))) ] )
+
+        PinClicked entry ->
+            ( pin { entry | pinned = not entry.pinned } model, [] )
+
+        ForbiddenClicked ->
+            ( model, [ Fetch "forbidden" (Http.get "http://example.com/") ] )
+
+        CrashClicked ->
+            halt "crash button"
+
+        SpinClicked ->
+            spin model
+
+
+add : Entry -> Model -> Model
+add entry model =
+    if BigDict.member entry.id model.entries then
+        model
+
+    else
+        { model
+            | entries = BigDict.insert entry.id entry model.entries
+            , recent = List.take 20 (entry :: model.recent)
+            , count = model.count + 1
+        }
+
+
+{-| Store an entry again after pinning or unpinning it. -}
+pin : Entry -> Model -> Model
+pin entry model =
+    let
+        others =
+            List.filter (\e -> e.id /= entry.id) model.pinned
+
+        changed e =
+            if e.id == entry.id then
+                entry
+
+            else
+                e
+    in
+    { model
+        | entries = BigDict.insert entry.id entry model.entries
+        , recent = List.map changed model.recent
+        , pinned =
+            if entry.pinned then
+                entry :: others
+
+            else
+                others
+    }
+
+
+spin : Model -> a
+spin model =
+    spin model
+
+
+latest : Int -> Model -> Value
+latest n model =
+    VList (List.map entryCodec.encode (List.take n model.recent))
+
+
+view : Model -> Html Msg
+view model =
+    Html.div [ Html.class "guestbook" ]
+        [ Html.h1 [] [ Html.text "Guestbook" ]
+        , Html.p [ Html.class "banner" ] [ Html.text model.banner ]
+        , Html.section [ Html.class "sign" ]
+            [ Html.input [ Html.placeholder "Your name", Html.value model.name, Html.onInput NameChanged ] []
+            , Html.input [ Html.placeholder "Say something", Html.value model.text, Html.onInput TextChanged ] []
+            , Html.button [ Html.class "main", Html.onClick SignClicked ] [ Html.text "Sign" ]
+            ]
+        , Html.section [ Html.class "break" ]
+            [ Html.span [] [ Html.text "Break things on purpose:" ]
+            , Html.button [ Html.onClick ForbiddenClicked ] [ Html.text "Forbidden" ]
+            , Html.button [ Html.onClick CrashClicked ] [ Html.text "Crash" ]
+            , Html.button [ Html.onClick SpinClicked ] [ Html.text "Spin" ]
+            ]
+        , Html.p [ Html.class "count" ] [ Html.text (String.fromInt model.count ++ " signed") ]
+        , Html.ul [ Html.class "entries" ] (List.map viewEntry (model.pinned ++ List.filter (\e -> not e.pinned) model.recent))
+        ]
+
+
+viewEntry : Entry -> Html Msg
+viewEntry entry =
+    Html.li
+        [ Html.class
+            (if entry.pinned then
+                "entry pinned"
+
+             else
+                "entry"
+            )
+        ]
+        [ Html.strong [] [ Html.text entry.name ]
+        , Html.span [ Html.class "said" ] [ Html.text entry.text ]
+        , Html.small [] [ Html.text (Time.toText entry.at ++ " · " ++ Bytes.toHex entry.id) ]
+        , Html.button [ Html.onClick (PinClicked entry) ]
+            [ Html.text
+                (if entry.pinned then
+                    "Unpin"
+
+                 else
+                    "Pin"
+                )
+            ]
+        ]
+
+
+codec : Codec Model
+codec =
+    Codec.record Model
+        |> Codec.field "entries" .entries (Codec.bigDict Codec.bytes entryCodec)
+        |> Codec.field "recent" .recent (Codec.list entryCodec)
+        |> Codec.fieldOr "pinned" .pinned (Codec.list entryCodec) []
+        |> Codec.field "count" .count Codec.int
+        |> Codec.field "name" .name Codec.string
+        |> Codec.field "text" .text Codec.string
+        |> Codec.field "banner" .banner Codec.string
+        |> Codec.done
+
+
+entryCodec : Codec Entry
+entryCodec =
+    Codec.record Entry
+        |> Codec.field "id" .id Codec.bytes
+        |> Codec.field "name" .name Codec.string
+        |> Codec.field "text" .text Codec.string
+        |> Codec.field "at" .at Codec.int
+        |> Codec.fieldOr "pinned" .pinned Codec.bool False
+        |> Codec.field "mood" .mood Codec.string
+        |> Codec.done

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"container/list"
 	"fmt"
 	"math"
 )
@@ -31,11 +32,19 @@ type Evaluator struct {
 	Load func(Hash) ([]byte, error)
 	// New holds the saved form of every box made since it was last cleared.
 	New map[Hash][]byte
+	// CacheLimit bounds the saved size of the boxes kept in memory. 0 is no limit.
+	CacheLimit int
 
-	cache map[Hash]cached
+	cache     map[Hash]*list.Element // of *cached
+	recent    list.List              // the most recently used first
+	cacheSize int
 }
 
+// CacheSize is the saved size of the boxes in memory.
+func (ev *Evaluator) CacheSize() int { return ev.cacheSize }
+
 type cached struct {
+	hash  Hash
 	value Value
 	size  int
 }
@@ -361,32 +370,62 @@ func (r *run) put(v Value) (Value, error) {
 }
 
 func (r *run) get(b Box) (Value, error) {
-	c, ok := r.ev.cache[b.Hash]
-	if !ok {
-		if r.ev.Load == nil {
-			return nil, fmt.Errorf("box %x is not in the store", b.Hash)
-		}
-		data, err := r.ev.Load(b.Hash)
-		if err != nil {
-			return nil, fmt.Errorf("loading box %x: %w", b.Hash, err)
-		}
-		if HashOf(data) != b.Hash {
-			return nil, fmt.Errorf("box %x is damaged in the store", b.Hash)
-		}
-		v, err := Decode(data)
-		if err != nil {
-			return nil, fmt.Errorf("box %x: %w", b.Hash, err)
-		}
-		c = r.ev.remember(b.Hash, v, len(data))
+	c, err := r.ev.box(b.Hash)
+	if err != nil {
+		return nil, err
 	}
 	return c.value, r.spendBytes(int64(c.size))
 }
 
-func (ev *Evaluator) remember(h Hash, v Value, size int) cached {
-	if ev.cache == nil {
-		ev.cache = map[Hash]cached{}
+// Open reads a box, outside of any program.
+func (ev *Evaluator) Open(h Hash) (Value, error) {
+	c, err := ev.box(h)
+	if err != nil {
+		return nil, err
 	}
-	c := cached{v, size}
-	ev.cache[h] = c
+	return c.value, nil
+}
+
+func (ev *Evaluator) box(h Hash) (*cached, error) {
+	if e, ok := ev.cache[h]; ok {
+		ev.recent.MoveToFront(e)
+		return e.Value.(*cached), nil
+	}
+	data, ok := ev.New[h]
+	if !ok {
+		if ev.Load == nil {
+			return nil, fmt.Errorf("box %x is not in the store", h)
+		}
+		var err error
+		if data, err = ev.Load(h); err != nil {
+			return nil, fmt.Errorf("loading box %x: %w", h, err)
+		}
+		if HashOf(data) != h {
+			return nil, fmt.Errorf("box %x is damaged in the store", h)
+		}
+	}
+	v, err := Decode(data)
+	if err != nil {
+		return nil, fmt.Errorf("box %x: %w", h, err)
+	}
+	return ev.remember(h, v, len(data)), nil
+}
+
+func (ev *Evaluator) remember(h Hash, v Value, size int) *cached {
+	if e, ok := ev.cache[h]; ok {
+		ev.recent.MoveToFront(e)
+		return e.Value.(*cached)
+	}
+	if ev.cache == nil {
+		ev.cache = map[Hash]*list.Element{}
+	}
+	c := &cached{h, v, size}
+	ev.cache[h] = ev.recent.PushFront(c)
+	ev.cacheSize += size
+	for ev.CacheLimit > 0 && ev.cacheSize > ev.CacheLimit && ev.recent.Len() > 1 {
+		old := ev.recent.Remove(ev.recent.Back()).(*cached)
+		delete(ev.cache, old.hash)
+		ev.cacheSize -= old.size
+	}
 	return c
 }

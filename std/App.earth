@@ -98,45 +98,55 @@ type Running
         }
 
 
-run : App model msg -> model -> Running
-run app model =
+{-| The app and its model are in boxes, as all four functions hold on to them and
+each would otherwise save its own copy.
+-}
+run : Box (App model msg) -> model -> Running
+run boxedApp start =
     let
+        boxedModel =
+            Box.put start
+
+        -- Nothing here may run until it is called, so these take an argument.
+        unchanged _ =
+            ( run boxedApp (Box.get boxedModel), [] )
+
         update context msg =
             let
                 ( next, effects ) =
-                    app.update context msg model
+                    (Box.get boxedApp).update context msg (Box.get boxedModel)
             in
-            ( run app next, effects )
+            ( run boxedApp next, effects )
 
-        nothing =
-            ( run app model, [] )
+        view _ =
+            (Box.get boxedApp).view (Box.get boxedModel)
     in
     Running
         { receive =
             \context event ->
-                case app.incoming event of
+                case (Box.get boxedApp).incoming event of
                     Just msg ->
                         update context msg
 
                     Nothing ->
-                        nothing
-        , screen = \_ -> Html.toValue (app.view model)
+                        unchanged ()
+        , screen = \_ -> Html.toValue (view ())
         , click =
             \context number words ->
-                case Html.handler number (app.view model) of
+                case Html.handler number (view ()) of
                     Just make ->
                         update context (make words)
 
                     Nothing ->
-                        nothing
-        , save = \_ -> app.codec.encode model
+                        unchanged ()
+        , save = \_ -> (Box.get boxedApp).codec.encode (Box.get boxedModel)
         }
 
 
 {-| The value in a package that has a name and a stamp. The stamp is the promise
 that makes the change of type safe.
 -}
-open : String -> String -> Package -> Maybe a
+open : String -> String -> Package -> Maybe (Box a)
 open name stamp package =
     let
         look left =
@@ -146,7 +156,7 @@ open name stamp package =
 
                 one :: rest ->
                     if one.name == name && one.stamp == stamp then
-                        Just (Core.cast (Box.get one.value))
+                        Just (Core.cast one.value)
 
                     else
                         look rest

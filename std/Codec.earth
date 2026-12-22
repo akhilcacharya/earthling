@@ -81,11 +81,18 @@ bool =
 
 maybe : Codec a -> Codec (Maybe a)
 maybe inner =
+    let
+        encode =
+            inner.encode
+
+        decode =
+            inner.decode
+    in
     { encode =
         \m ->
             case m of
                 Just x ->
-                    VVariant "Just" [ inner.encode x ]
+                    VVariant "Just" [ encode x ]
 
                 Nothing ->
                     VVariant "Nothing" []
@@ -93,7 +100,7 @@ maybe inner =
         \v ->
             case v of
                 VVariant "Just" [ x ] ->
-                    Result.map Just (inner.decode x)
+                    Result.map Just (decode x)
 
                 VVariant "Nothing" [] ->
                     Ok Nothing
@@ -105,12 +112,19 @@ maybe inner =
 
 list : Codec a -> Codec (List a)
 list inner =
-    { encode = \items -> VList (List.map inner.encode items)
+    let
+        encode =
+            inner.encode
+
+        decode =
+            inner.decode
+    in
+    { encode = \items -> VList (List.map encode items)
     , decode =
         \v ->
             case v of
                 VList items ->
-                    Result.combine (List.map inner.decode items)
+                    Result.combine (List.map decode items)
 
                 _ ->
                     Err "expected a list"
@@ -119,12 +133,19 @@ list inner =
 
 pair : Codec a -> Codec b -> Codec ( a, b )
 pair one two =
-    { encode = \( a, b ) -> VList [ one.encode a, two.encode b ]
+    let
+        ( encodeOne, encodeTwo ) =
+            ( one.encode, two.encode )
+
+        ( decodeOne, decodeTwo ) =
+            ( one.decode, two.decode )
+    in
+    { encode = \( a, b ) -> VList [ encodeOne a, encodeTwo b ]
     , decode =
         \v ->
             case v of
                 VList [ a, b ] ->
-                    Result.map2 Tuple.pair (one.decode a) (two.decode b)
+                    Result.map2 Tuple.pair (decodeOne a) (decodeTwo b)
 
                 _ ->
                     Err "expected a pair"
@@ -144,8 +165,15 @@ bigDict key item =
 {-| Use a codec for a different type, given how to turn each into the other. -}
 map : (a -> b) -> (b -> a) -> Codec a -> Codec b
 map to from inner =
-    { encode = \b -> inner.encode (from b)
-    , decode = \v -> Result.map to (inner.decode v)
+    let
+        encode =
+            inner.encode
+
+        decode =
+            inner.decode
+    in
+    { encode = \b -> encode (from b)
+    , decode = \v -> Result.map to (decode v)
     }
 
 
@@ -153,32 +181,34 @@ map to from inner =
 oneOf : List (Codec a) -> Codec a
 oneOf codecs =
     let
+        decoders =
+            List.map .decode codecs
+
+        encoder =
+            case codecs of
+                [] ->
+                    halt "oneOf needs a codec"
+
+                newest :: _ ->
+                    newest.encode
+
         try v left =
             case left of
                 [] ->
                     Err "no codec fits"
 
                 [ only ] ->
-                    only.decode v
+                    only v
 
-                first :: rest ->
-                    case first.decode v of
+                decode :: rest ->
+                    case decode v of
                         Ok a ->
                             Ok a
 
                         Err _ ->
                             try v rest
     in
-    { encode =
-        \a ->
-            case codecs of
-                [] ->
-                    halt "oneOf needs a codec"
-
-                first :: _ ->
-                    first.encode a
-    , decode = \v -> try v codecs
-    }
+    { encode = encoder, decode = \v -> try v decoders }
 
 
 {-| A codec for a record, part way through. -}
@@ -206,17 +236,32 @@ fieldOr name read inner default builder =
 
 withField : String -> (record -> a) -> Codec a -> Result String a -> Builder record (a -> make) -> Builder record make
 withField name read inner missing builder =
-    { fields = \r -> ( name, inner.encode (read r) ) :: builder.fields r
+    let
+        -- Take these out first. A function that held on to the whole of builder or
+        -- inner would save parts it has no use for, twice as many with each field.
+        earlier =
+            builder.fields
+
+        start =
+            builder.build
+
+        encode =
+            inner.encode
+
+        decode =
+            inner.decode
+    in
+    { fields = \r -> ( name, encode (read r) ) :: earlier r
     , build =
         \v ->
-            case builder.build v of
+            case start v of
                 Err why ->
                     Err why
 
                 Ok make ->
                     case Value.field name v of
                         Just saved ->
-                            case inner.decode saved of
+                            case decode saved of
                                 Ok a ->
                                     Ok (make a)
 
@@ -230,12 +275,19 @@ withField name read inner missing builder =
 
 done : Builder record record -> Codec record
 done builder =
-    { encode = \r -> VRecord (List.reverse (builder.fields r))
+    let
+        fields =
+            builder.fields
+
+        build =
+            builder.build
+    in
+    { encode = \r -> VRecord (List.reverse (fields r))
     , decode =
         \v ->
             case v of
                 VRecord _ ->
-                    builder.build v
+                    build v
 
                 _ ->
                     Err "expected a record"
