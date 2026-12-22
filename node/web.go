@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
 	"encoding/base64"
@@ -14,6 +15,8 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -68,7 +71,7 @@ func newWeb(n *Node, address string) (*web, error) {
 	}
 	// Ids from before a restart must never be mistaken for new ones.
 	w := &web{n: n, listener: listener, nextID: time.Now().UnixMicro(), waiting: map[int64]chan webResponse{},
-		sockets: map[int64]*socket{}, sessions: map[string]bool{}}
+		sockets: map[int64]*socket{}, sessions: readSessions(n.dir)}
 	page, err := fs.Sub(pageFiles, "page")
 	if err != nil {
 		return nil, err
@@ -79,7 +82,7 @@ func newWeb(n *Node, address string) (*web, error) {
 	mux.HandleFunc("GET /login", w.login)
 	mux.HandleFunc("GET /socket", w.owner(w.socket))
 	mux.HandleFunc("/", w.owner(func(rw http.ResponseWriter, r *http.Request) {
-		rw.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'none'; frame-ancestors 'none'")
+		rw.Header().Set("Content-Security-Policy", "default-src 'self'; font-src 'self' data:; img-src 'none'; frame-ancestors 'none'")
 		files.ServeHTTP(rw, r)
 	}))
 	w.server = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
@@ -105,24 +108,54 @@ func (w *web) login(rw http.ResponseWriter, r *http.Request) {
 	given := r.URL.Query().Get("token")
 	good := w.token != "" && subtle.ConstantTimeCompare([]byte(given), []byte(w.token)) == 1
 	session := secret()
+	var err error
 	if good {
 		w.token = ""
-		w.sessions[session] = true
+		w.sessions[sessionHash(session)] = true
+		err = writeSessions(w.n.dir, w.sessions)
 	}
 	w.mu.Unlock()
+	if err != nil {
+		w.n.opt.Log.Printf("this sign-in will not outlive a restart: %v", err)
+	}
 	if !good {
 		http.Error(rw, "This link has been used or replaced. Run earthling link for a new one.", http.StatusForbidden)
 		return
 	}
-	http.SetCookie(rw, &http.Cookie{Name: cookieName, Value: session, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode})
+	http.SetCookie(rw, &http.Cookie{Name: w.cookie(), Value: session, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: 365 * 24 * 3600})
 	http.Redirect(rw, r, "/", http.StatusSeeOther)
+}
+
+// cookie is the name of our cookie. Browsers share cookies between ports, so nodes on
+// one machine need names of their own.
+func (w *web) cookie() string {
+	_, port, _ := net.SplitHostPort(w.listener.Addr().String())
+	return cookieName + "-" + port
+}
+
+// Signed-in browsers stay so when the node restarts. Only hashes are kept, so that
+// reading the file does not let anyone in.
+func sessionHash(session string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(session))) }
+
+func readSessions(dir string) map[string]bool {
+	out := map[string]bool{}
+	data, _ := os.ReadFile(filepath.Join(dir, "sessions"))
+	for _, line := range strings.Fields(string(data)) {
+		out[line] = true
+	}
+	return out
+}
+
+func writeSessions(dir string, sessions map[string]bool) error {
+	lines := slices.Sorted(maps.Keys(sessions))
+	return writeFile(filepath.Join(dir, "sessions"), []byte(strings.Join(lines, "\n")+"\n"))
 }
 
 func (w *web) owner(f http.HandlerFunc) http.HandlerFunc {
 	return func(rw http.ResponseWriter, r *http.Request) {
-		c, err := r.Cookie(cookieName)
+		c, err := r.Cookie(w.cookie())
 		w.mu.Lock()
-		good := err == nil && w.sessions[c.Value]
+		good := err == nil && w.sessions[sessionHash(c.Value)]
 		w.mu.Unlock()
 		if !good {
 			http.Error(rw, "Sign in with the link that earthling run printed.", http.StatusForbidden)

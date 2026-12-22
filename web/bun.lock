@@ -9,6 +9,7 @@
         "react-dom": "^19.3.1",
       },
       "devDependencies": {
+        "@fontsource-variable/instrument-sans": "^5.3.1",
         "@types/react": "^19.3.4",
         "@types/react-dom": "^19.3.0",
         "typescript": "^7.1.2",
@@ -16,6 +17,8 @@
     },
   },
   "packages": {
+    "@fontsource-variable/instrument-sans": ["@fontsource-variable/instrument-sans@5.3.1", "", {}, "sha512-wzGCv+XcXpLmEGHols6perKNHgP9yzf4Qvrr2Q7z10wb2SxAHmYJDsVzXSGhBrabKMalfFHBC0zOIL6MiGkK9A=="],
+
     "@types/react": ["@types/react@19.3.4", "", { "dependencies": { "csstype": "^3.2.2" } }, "sha512-T+yZThgNTZ3fbdj82vUZZMO8JtHd6YiHXHhd65LkIyi8wrWmc3rMXgQsFM0M7AqNqkr+A0Yvvg9+Do6MlK5GbA=="],
 
     "@types/react-dom": ["@types/react-dom@19.3.0", "", { "peerDependencies": { "@types/react": "^19.3.0" } }, "sha512-ZI7bU42mZXXKHn/qNLEw2IrbiINU7X5+vfgdixBHkCNpYWXjKgfQ/P+uyGb5CjOLB9UcnTeg3rylQtV2hym44Q=="],

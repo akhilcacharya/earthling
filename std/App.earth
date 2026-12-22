@@ -32,6 +32,9 @@ type alias Screen =
     Value
 
 
+{-| `Woke` says that the node has started again. Only the app that holds `PeerLink`
+hears it.
+-}
 type Incoming
     = Started
     | Timer String
@@ -40,6 +43,7 @@ type Incoming
     | Told Name Value
     | Packet String Bytes
     | Line String
+    | Woke
 
 
 type Effect

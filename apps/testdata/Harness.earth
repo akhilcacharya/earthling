@@ -1,0 +1,13 @@
+module Harness exposing (reload, start)
+
+import Network
+
+
+start : Running
+start =
+    App.run (Box.put Network.app) Network.app.init
+
+
+reload : Value -> Result String Running
+reload saved =
+    Result.map (App.run (Box.put Network.app)) (Network.app.codec.decode saved)

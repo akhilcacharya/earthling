@@ -1,0 +1,229 @@
+module Keys exposing (Change, Compared(..), History, codec, compare, currentKey, currentRecovery, extend, nameOf, readChange, size, start, valid, writeChange)
+
+{-| The history of a node's signing keys.
+
+A node is known by the hash of its first public key, for good. Each later change is
+signed by the key before it, so anyone with the history can check the present key
+against the name. A recovery key, kept somewhere safe, may sign one change if the
+main key is lost.
+-}
+
+
+type alias History =
+    { first : Bytes, changes : List Change }
+
+
+{-| What holds from here on: a key, and a recovery key or nothing. -}
+type alias Change =
+    { counter : Int, key : Bytes, recovery : Bytes, byRecovery : Bool, signature : Bytes }
+
+
+type Compared
+    = Same
+    | Newer
+    | Older
+    | Disputed
+
+
+start : Bytes -> History
+start public =
+    { first = public, changes = [] }
+
+
+nameOf : History -> Bytes
+nameOf history =
+    Hash.sha256 history.first
+
+
+size : History -> Int
+size history =
+    List.length history.changes
+
+
+currentKey : History -> Bytes
+currentKey history =
+    case List.last history.changes of
+        Just latest ->
+            latest.key
+
+        Nothing ->
+            history.first
+
+
+currentRecovery : History -> Bytes
+currentRecovery history =
+    case List.last history.changes of
+        Just latest ->
+            latest.recovery
+
+        Nothing ->
+            Bytes.empty
+
+
+{-| What a change signs. It holds the signature before it, so that no change can be
+moved to another place or another history.
+-}
+signedText : Bytes -> Bytes -> Change -> Bytes
+signedText name before entry =
+    Bytes.fromString "earthling key change"
+        ++ Value.toBytes
+            (VList
+                [ VBytes name
+                , VBytes before
+                , VInt entry.counter
+                , VBytes entry.key
+                , VBytes entry.recovery
+                , VInt
+                    (if entry.byRecovery then
+                        1
+
+                     else
+                        0
+                    )
+                ]
+            )
+
+
+lastSignature : History -> Bytes
+lastSignature history =
+    case List.last history.changes of
+        Just latest ->
+            latest.signature
+
+        Nothing ->
+            Bytes.empty
+
+
+{-| Add a change, signed with the secret of the present key, or of the recovery key. -}
+extend : { secret : Bytes, byRecovery : Bool, key : Bytes, recovery : Bytes } -> History -> History
+extend new history =
+    let
+        entry =
+            { counter = size history + 1, key = new.key, recovery = new.recovery, byRecovery = new.byRecovery, signature = Bytes.empty }
+
+        signature =
+            Sign.sign new.secret (signedText (nameOf history) (lastSignature history) entry)
+    in
+    { history | changes = history.changes ++ [ { entry | signature = signature } ] }
+
+
+{-| Check every signature from the first key on. -}
+valid : History -> Bool
+valid history =
+    let
+        name =
+            nameOf history
+
+        check left counter key recovery before =
+            case left of
+                [] ->
+                    True
+
+                entry :: rest ->
+                    let
+                        signer =
+                            if entry.byRecovery then
+                                recovery
+
+                            else
+                                key
+                    in
+                    entry.counter
+                        == counter
+                        && Bytes.length signer
+                        == 32
+                        && Bytes.length entry.key
+                        == 32
+                        -- A recovery key works once.
+                        && not (entry.byRecovery && entry.recovery == recovery)
+                        && Sign.verify signer (signedText name before entry) entry.signature
+                        && check rest (counter + 1) entry.key entry.recovery entry.signature
+    in
+    Bytes.length history.first == 32 && size history <= 64 && check history.changes 1 history.first Bytes.empty Bytes.empty
+
+
+{-| How a history we are shown stands to the one we hold for the same name. Both must
+be valid.
+
+Two different changes in the same place mean that someone else has the key as well.
+If just one of them was signed by the recovery key, that one holds, as this is what
+the recovery key is for. Otherwise nobody can tell from here who is who.
+-}
+compare : History -> History -> Compared
+compare held shown =
+    let
+        go a b =
+            case ( a, b ) of
+                ( [], [] ) ->
+                    Same
+
+                ( [], _ ) ->
+                    Newer
+
+                ( _, [] ) ->
+                    Older
+
+                ( x :: xs, y :: ys ) ->
+                    if x.key == y.key && x.recovery == y.recovery && x.byRecovery == y.byRecovery then
+                        go xs ys
+
+                    else if y.byRecovery && not x.byRecovery then
+                        Newer
+
+                    else if x.byRecovery && not y.byRecovery then
+                        Older
+
+                    else
+                        Disputed
+    in
+    if held.first /= shown.first then
+        Disputed
+
+    else
+        go held.changes shown.changes
+
+
+{-| A change as short as it can be. Its place in the list gives its number. -}
+writeChange : Change -> Value
+writeChange entry =
+    VList
+        [ VBytes entry.key
+        , VBytes entry.recovery
+        , VInt
+            (if entry.byRecovery then
+                1
+
+             else
+                0
+            )
+        , VBytes entry.signature
+        ]
+
+
+readChange : Int -> Value -> Maybe Change
+readChange counter value =
+    case value of
+        VList [ VBytes key, VBytes recovery, VInt flag, VBytes signature ] ->
+            Just { counter = counter, key = key, recovery = recovery, byRecovery = flag == 1, signature = signature }
+
+        _ ->
+            Nothing
+
+
+codec : Codec History
+codec =
+    Codec.record History
+        |> Codec.field "first" .first Codec.bytes
+        |> Codec.field "changes" .changes (Codec.list changeCodec)
+        |> Codec.done
+
+
+changeCodec : Codec Change
+changeCodec =
+    Codec.record Change
+        |> Codec.field "counter" .counter Codec.int
+        |> Codec.field "key" .key Codec.bytes
+        |> Codec.field "recovery" .recovery Codec.bytes
+        |> Codec.field "byRecovery" .byRecovery Codec.bool
+        |> Codec.field "signature" .signature Codec.bytes
+        |> Codec.done

@@ -3,9 +3,11 @@ package node
 import (
 	"bufio"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -44,7 +46,7 @@ func (n *Node) stopDrivers() {
 		n.web.stop()
 	}
 	if n.peers != nil {
-		n.peers.conn.Close()
+		n.peers.stop()
 	}
 	if n.commands != nil {
 		n.commands.stop()
@@ -187,10 +189,38 @@ func (n *Node) fetch(id int64, req webRequest) {
 	done(ok(webResponse{resp.StatusCode, headersOf(resp.Header), string(data)}.value()))
 }
 
-// peers moves raw packets. The language does all the encryption.
-type peers struct{ conn *net.UDPConn }
+// peers moves raw packets. The language does all the encryption. Packets leave in
+// the order they were sent, and one that cannot leave at once is dropped, as the
+// network would do.
+type peers struct {
+	conn *net.UDPConn
+	out  chan packet
+	done chan struct{}
 
-const maxPacket = 60_000
+	mu    sync.Mutex
+	names map[string]*resolved // addresses with a host name in them
+}
+
+type packet struct {
+	to   netip.AddrPort
+	data []byte
+}
+
+type resolved struct {
+	at      netip.AddrPort
+	until   time.Time
+	waiting [][]byte // packets for when the first answer comes; nil if none is awaited
+}
+
+const (
+	maxPacket = 4096
+	maxNames  = 1000
+
+	// A stranger's packets cost a disk write each, so there is a limit for one
+	// sender and one for all. Honest nodes stay far below both.
+	packetsPerSource = 400 // each second
+	packetsInAll     = 2000
+)
 
 func newPeers(n *Node, address string) (*peers, error) {
 	at, err := net.ResolveUDPAddr("udp", address)
@@ -201,41 +231,131 @@ func newPeers(n *Node, address string) (*peers, error) {
 	if err != nil {
 		return nil, err
 	}
-	go func() {
-		b := make([]byte, 1<<16)
-		for {
-			size, from, err := conn.ReadFromUDPAddrPort(b)
-			if err != nil {
-				select {
-				case <-n.quit:
-					return
-				default:
-				}
-				if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
-					if strings.Contains(err.Error(), "closed") {
-						return
-					}
-				}
-				continue
+	conn.SetReadBuffer(1 << 20) // more is better, but the default will do
+	p := &peers{conn: conn, out: make(chan packet, 1024), done: make(chan struct{}), names: map[string]*resolved{}}
+	go p.receive(n)
+	go p.write()
+	return p, nil
+}
+
+func (p *peers) stop() {
+	close(p.done)
+	p.conn.Close()
+}
+
+func (p *peers) receive(n *Node) {
+	var limit limiter
+	b := make([]byte, maxPacket+1)
+	for {
+		size, from, err := p.conn.ReadFromUDPAddrPort(b)
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return
 			}
-			packet := core.Bytes(b[:size])
-			// Losing a packet is better than falling behind.
-			select {
-			case n.inputs <- input{body: body(bodyPeerBytes, core.Bytes(from.String()), packet)}:
-			default:
-			}
+			time.Sleep(time.Millisecond) // so that no lasting error keeps us busy
+			continue
 		}
-	}()
-	return &peers{conn}, nil
+		from = netip.AddrPortFrom(from.Addr().Unmap(), from.Port())
+		if size > maxPacket || !limit.allow(from.Addr(), time.Now()) {
+			continue
+		}
+		packet := core.Bytes(b[:size])
+		// Losing a packet is better than falling behind.
+		select {
+		case n.inputs <- input{body: body(bodyPeerBytes, core.Bytes(from.String()), packet)}:
+		default:
+		}
+	}
+}
+
+// limiter counts packets in each second.
+type limiter struct {
+	second int64
+	all    int
+	from   map[netip.Addr]int
+}
+
+func (l *limiter) allow(from netip.Addr, now time.Time) bool {
+	if s := now.Unix(); s != l.second {
+		l.second, l.all, l.from = s, 0, map[netip.Addr]int{}
+	}
+	if from.Is6() {
+		// One subscriber has at least a whole /64.
+		if prefix, err := from.Prefix(64); err == nil {
+			from = prefix.Addr()
+		}
+	}
+	if l.all >= packetsInAll || l.from[from] >= packetsPerSource {
+		return false
+	}
+	l.all++
+	l.from[from]++
+	return true
+}
+
+func (p *peers) write() {
+	for {
+		select {
+		case <-p.done:
+			return
+		case out := <-p.out:
+			p.conn.WriteToUDPAddrPort(out.data, out.to)
+		}
+	}
+}
+
+func (p *peers) queue(to netip.AddrPort, data []byte) {
+	select {
+	case p.out <- packet{to, data}:
+	default:
+	}
 }
 
 func (p *peers) send(to string, data []byte) {
 	if len(data) > maxPacket {
 		return
 	}
-	go func() {
-		if at, err := net.ResolveUDPAddr("udp", to); err == nil {
-			p.conn.WriteToUDP(data, at)
+	if at, err := netip.ParseAddrPort(to); err == nil {
+		p.queue(at, data)
+		return
+	}
+	// A host name. Looking it up can take long, so nothing waits for that but its
+	// own packets, and an old answer serves until there is a new one.
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	name := p.names[to]
+	if name == nil {
+		if len(p.names) >= maxNames {
+			clear(p.names)
 		}
-	}()
+		name = &resolved{waiting: [][]byte{}}
+		p.names[to] = name
+	}
+	if name.at.IsValid() {
+		p.queue(name.at, data)
+	} else if len(name.waiting) < 32 {
+		name.waiting = append(name.waiting, data)
+	}
+	if time.Now().After(name.until) {
+		name.until = time.Now().Add(time.Minute)
+		go p.resolve(to, name)
+	}
+}
+
+func (p *peers) resolve(to string, name *resolved) {
+	at, err := net.ResolveUDPAddr("udp", to)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err == nil {
+		name.at = at.AddrPort()
+	} else if !name.at.IsValid() {
+		name.until = time.Now().Add(5 * time.Second)
+	}
+	waiting := name.waiting
+	name.waiting = nil
+	if name.at.IsValid() {
+		for _, data := range waiting {
+			p.queue(name.at, data)
+		}
+	}
 }

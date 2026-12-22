@@ -269,6 +269,9 @@ func Open(dir string, opt Options) (*Node, error) {
 		if err != nil {
 			return nil, fmt.Errorf("the state in the snapshot: %w", err)
 		}
+		if core.HashOf(data) != snap.Hash {
+			return nil, errors.New("the saved state is damaged. Delete the file named snapshot to rebuild it from the log")
+		}
 		if n.m.value, err = core.Decode(data); err != nil {
 			return nil, err
 		}

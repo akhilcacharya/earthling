@@ -158,7 +158,8 @@ handle event progress =
             webRequest event id request progress
 
         SocketOpened id ->
-            emit (Driver.SocketSend id (appList state)) progress
+            -- No app is called "", so this one watches none yet.
+            emit (Driver.SocketSend id (appList state)) { progress | state = { state | sockets = Dict.insert id "" state.sockets } }
 
         SocketClosed id ->
             { progress | state = { state | sockets = Dict.remove id state.sockets } }
@@ -233,9 +234,17 @@ reboot event progress =
 
         set ( id, alarm ) =
             Driver.SetTimer id alarm.at
+
+        awake =
+            case holder PeerLink state of
+                Just app ->
+                    [ Give app Woke ]
+
+                Nothing ->
+                    []
     in
     work event
-        (List.filterMap lost (Dict.toList state.waiting))
+        (awake ++ List.filterMap lost (Dict.toList state.waiting))
         { progress
             | state = { state | sockets = Dict.empty, waiting = Dict.empty }
             , effects = List.map set (Dict.toList state.timers)
@@ -247,11 +256,11 @@ reboot event progress =
 
 
 {-| No event may set off more runs than this, however apps tell each other things,
-so that their shares can never add up to the whole budget.
+so that their shares, with 1/50 each for screens, never add up to the whole budget.
 -}
 mostRuns : Int
 mostRuns =
-    10
+    12
 
 
 work : Event -> List Work -> Progress -> Progress
@@ -380,6 +389,15 @@ ask event name grants effect progress =
         without label =
             Dict.filter (\_ alarm -> alarm.app /= name || alarm.label /= label) state.timers
 
+        -- An app may always answer one that has the grant to talk to it.
+        answers other =
+            case Dict.get other state.apps of
+                Just app ->
+                    List.member (Talk name) app.grants
+
+                Nothing ->
+                    False
+
         cancelled label =
             Dict.toList state.timers
                 |> List.filter (\( _, alarm ) -> alarm.app == name && alarm.label == label)
@@ -437,7 +455,7 @@ ask event name grants effect progress =
                 ( progress, [] )
 
         Tell other value ->
-            if List.member (Talk other) grants then
+            if List.member (Talk other) grants || answers other then
                 ( progress, [ Give other (Told name value) ] )
 
             else

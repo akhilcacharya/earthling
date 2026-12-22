@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -66,6 +67,8 @@ func (l *list) String() string     { return strings.Join(*l, ", ") }
 func (l *list) Set(s string) error { *l = append(*l, s); return nil }
 
 func run(command string, args []string) error {
+	// Steps make many small values that soon die, so it pays to collect them seldom.
+	debug.SetGCPercent(800)
 	flags := flag.NewFlagSet("earthling "+command, flag.ContinueOnError)
 	var opt node.Options
 	var kernel, name string
@@ -151,6 +154,7 @@ func run(command string, args []string) error {
 		if err := need(1, 1); err != nil {
 			return err
 		}
+		debug.SetMemoryLimit(int64(opt.BoxCache) + 160<<20)
 		opt.Out = os.Stdout
 		opt.Log = log.New(os.Stderr, "", log.LstdFlags)
 		if console {

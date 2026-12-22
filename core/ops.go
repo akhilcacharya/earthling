@@ -39,8 +39,18 @@ func (c OpCode) Args() int { return ops[c].args }
 
 func init() {
 	ops = [27]operation{
-		{"add", 2, numbers(linear, func(a, b *big.Int) (Value, error) { return Number{new(big.Int).Add(a, b)}, nil })},
-		{"sub", 2, numbers(linear, func(a, b *big.Int) (Value, error) { return Number{new(big.Int).Sub(a, b)}, nil })},
+		{"add", 2, numbers(linear, func(a, b *big.Int) (Value, error) {
+			if fits(a) && fits(b) {
+				return Int(a.Int64() + b.Int64()), nil
+			}
+			return Number{new(big.Int).Add(a, b)}, nil
+		})},
+		{"sub", 2, numbers(linear, func(a, b *big.Int) (Value, error) {
+			if fits(a) && fits(b) {
+				return Int(a.Int64() - b.Int64()), nil
+			}
+			return Number{new(big.Int).Sub(a, b)}, nil
+		})},
 		{"mul", 2, numbers(product, func(a, b *big.Int) (Value, error) { return Number{new(big.Int).Mul(a, b)}, nil })},
 		{"div", 2, numbers(product, func(a, b *big.Int) (Value, error) {
 			q, _, err := divide(a, b)
@@ -136,7 +146,12 @@ func init() {
 func just(v Value) Value { return Tag(0, v) }
 func nothing() Value     { return Tag(1) }
 
-func order(c int) Value { return Tag(uint32(c + 1)) }
+var orders = [3]Value{Tag(0), Tag(1), Tag(2)}
+
+func order(c int) Value { return orders[c+1] }
+
+// fits says whether a number is small enough that adding two cannot overflow.
+func fits(n *big.Int) bool { return n.BitLen() < 63 }
 
 func linear(a, b int64) int64 { return a + b }
 
@@ -180,6 +195,10 @@ func bytesOp(f func([]Bytes) (Value, error)) func(*run, []Value) (Value, error) 
 func divide(a, b *big.Int) (*big.Int, *big.Int, error) {
 	if b.Sign() == 0 {
 		return nil, nil, &Halt{BadValue}
+	}
+	if a.Sign() >= 0 && b.Sign() > 0 && fits(a) && fits(b) {
+		x, y := a.Int64(), b.Int64()
+		return Int(x / y).Int, Int(x % y).Int, nil
 	}
 	q, m := new(big.Int).QuoRem(a, b, new(big.Int))
 	if m.Sign() != 0 && m.Sign() != b.Sign() {

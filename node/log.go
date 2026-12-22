@@ -84,8 +84,9 @@ func readLog(dir string, from int64, f func(number int64, data []byte) error) (n
 				break
 			}
 			if err != nil {
-				// Only a crash part way through the very last write may leave this.
-				if rest, _ := io.Copy(io.Discard, r); last && errors.Is(err, errTorn) && rest == 0 {
+				// Only a crash part way through the very last write may leave this, or
+				// room for that write which was never filled in.
+				if last && errors.Is(err, errTorn) && onlyZeros(r) {
 					break
 				}
 				file.Close()
@@ -105,6 +106,18 @@ func readLog(dir string, from int64, f func(number int64, data []byte) error) (n
 	return next, good, nil
 }
 
+func onlyZeros(r io.ByteReader) bool {
+	for {
+		b, err := r.ReadByte()
+		if err != nil {
+			return err == io.EOF
+		}
+		if b != 0 {
+			return false
+		}
+	}
+}
+
 func readRecord(r io.Reader) ([]byte, error) {
 	var head [4]byte
 	if _, err := io.ReadFull(r, head[:]); err == io.EOF {
@@ -113,7 +126,7 @@ func readRecord(r io.Reader) ([]byte, error) {
 		return nil, errTorn
 	}
 	size := binary.LittleEndian.Uint32(head[:])
-	if size > maxRecord {
+	if size == 0 || size > maxRecord {
 		return nil, errTorn
 	}
 	data := make([]byte, size+4)

@@ -34,6 +34,9 @@ Bytes.fromHex "0g" == Nothing && Bytes.fromHex "abc" == Nothing
 Bytes.toString (Bytes.fromList [ 0xC0, 0x80 ]) == Nothing
 Bytes.toString (Bytes.fromList [ 0xED, 0xA0, 0x80 ]) == Nothing
 Bytes.toString (Bytes.fromString "é€🎉") == Just "é€🎉"
+Bytes.toString (Bytes.fromString (String.repeat 300 "a" ++ "é€🎉" ++ String.repeat 300 "b")) == Just (String.repeat 300 "a" ++ "é€🎉" ++ String.repeat 300 "b")
+Bytes.toString (Bytes.fromString (String.repeat 128 "a") ++ Bytes.fromList [ 128 ] ++ Bytes.fromString (String.repeat 200 "b")) == Nothing
+Bytes.toString (Bytes.fromString (String.repeat 255 "a") ++ Bytes.fromList [ 0xC3 ]) == Nothing
 Bytes.concat (List.map (Bytes.fromInt 1) [ 1, 2, 3 ]) == Bytes.fromList [ 1, 2, 3 ]
 Bytes.slice 2 99 (Bytes.fromString "abcd") == Bytes.fromString "cd"
 Dict.toList (List.foldl (\n d -> Dict.insert (modBy 101 (n * 37)) n d) Dict.empty (List.range 1 100)) |> List.map Tuple.first |> (==) (List.range 1 100)

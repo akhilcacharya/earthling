@@ -79,18 +79,19 @@ type run struct {
 	used   int64
 	limit  int64 // the tightest budget in force, as a value of used
 	frames []frame
+	parts  []Value // parts worked out so far, for every frame in turn
 }
 
 // frame is what to do with the next value worked out.
 type frame struct {
 	expr Expr    // Let, Match, Call, MakeTag or Op; nil for the two below
 	env  []Value // variables, oldest first
-	done []Value // parts of expr worked out so far
+	base int     // where the parts of expr begin
 
-	attempt    bool  // a running attempt; done is unused
-	ownLimit   int64 // the attempt's own budget, as a value of used
-	outerLimit int64 // the limit to restore after the attempt
-	// With expr nil and attempt false, done holds arguments still to be applied.
+	args       []Value // arguments still to be applied to the next value
+	attempt    bool    // a running attempt
+	ownLimit   int64   // the attempt's own budget, as a value of used
+	outerLimit int64   // the limit to restore after the attempt
 }
 
 // spend charges for work, or halts if the budget cannot cover it.
@@ -150,6 +151,7 @@ func (r *run) caught(err error) (Value, error) {
 			continue
 		}
 		r.limit = f.outerLimit
+		r.drop(f.base)
 		clear(r.frames[i:])
 		r.frames = r.frames[:i]
 		return Tag(1, Int(int64(halt.Reason))), nil
@@ -163,23 +165,78 @@ func at(env []Value, index int) Value { return env[len(env)-1-index] }
 // spare space, but only one after the other, once nothing can read the first's.
 func bind(env []Value, vs ...Value) []Value { return append(env, vs...) }
 
+// drop forgets the parts from base on.
+func (r *run) drop(base int) {
+	clear(r.parts[base:])
+	r.parts = r.parts[:base]
+}
+
+// simple gives the value of an expression that has no parts, and charges for it.
+func (r *run) simple(e Expr, env []Value) (Value, bool, error) {
+	switch x := e.(type) {
+	case *Var:
+		return at(env, x.Index), true, r.spend(1)
+	case *Lit:
+		return x.Value, true, r.spend(1)
+	}
+	return nil, false, nil
+}
+
+// gather works out parts for as long as they are simple. This only saves pushing a
+// frame for each. It gives how many it did.
+func (r *run) gather(es []Expr, env []Value) (int, error) {
+	for i, e := range es {
+		v, ok, err := r.simple(e, env)
+		if err != nil {
+			return i, err
+		}
+		if !ok {
+			return i, nil
+		}
+		r.parts = append(r.parts, v)
+	}
+	return len(es), nil
+}
+
 // eval works on e until it has a value, pushing a frame for each part it enters.
 func (r *run) eval(e Expr, env []Value) (Value, error) {
 	for {
 		if err := r.spend(1); err != nil {
 			return nil, err
 		}
+		var v Value
+		var err error
 		switch x := e.(type) {
 		case *Lit:
 			return x.Value, nil
 		case *Var:
 			return at(env, x.Index), nil
 		case *Let:
+			v, ok, err := r.simple(x.Value, env)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				e, env = x.Body, bind(env, v)
+				continue
+			}
 			r.frames = append(r.frames, frame{expr: x, env: env})
 			e = x.Value
+			continue
 		case *Match:
+			v, ok, err := r.simple(x.Subject, env)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				if e, env, err = choose(x, env, v); err != nil {
+					return nil, err
+				}
+				continue
+			}
 			r.frames = append(r.frames, frame{expr: x, env: env})
 			e = x.Subject
+			continue
 		case *LetRec:
 			if err := r.spend(int64(len(x.Members))); err != nil {
 				return nil, err
@@ -187,30 +244,90 @@ func (r *run) eval(e Expr, env []Value) (Value, error) {
 			c := newClosure(x.Members, capture(env, x.Captures))
 			env = bind(env, c.selves...)
 			e = x.Body
+			continue
 		case *Fn:
 			if err := r.spend(1); err != nil {
 				return nil, err
 			}
 			return newClosure(x.Member, capture(env, x.Captures)).selves[0], nil
 		case *Call:
-			r.frames = append(r.frames, frame{expr: x, env: env, done: make([]Value, 0, len(x.Args)+1)})
-			e = x.Func
-		case *MakeTag:
-			if len(x.Fields) == 0 {
-				if err := r.spend(1); err != nil {
-					return nil, err
-				}
-				return &Tagged{Tag: x.Tag}, nil
+			base := len(r.parts)
+			f, ok, err := r.simple(x.Func, env)
+			if err != nil {
+				return nil, err
 			}
-			r.frames = append(r.frames, frame{expr: x, env: env, done: make([]Value, 0, len(x.Fields))})
-			e = x.Fields[0]
-		case *Op: // every operation takes at least one argument
-			r.frames = append(r.frames, frame{expr: x, env: env, done: make([]Value, 0, len(x.Args))})
-			e = x.Args[0]
+			if !ok {
+				r.frames = append(r.frames, frame{expr: x, env: env, base: base})
+				e = x.Func
+				continue
+			}
+			r.parts = append(r.parts, f)
+			e, env, v, err = r.more(x, x.Args, env, base, false)
+			if err != nil || e == nil {
+				return v, err
+			}
+			continue
+		case *MakeTag:
+			e, env, v, err = r.more(x, x.Fields, env, len(r.parts), false)
+		case *Op:
+			e, env, v, err = r.more(x, x.Args, env, len(r.parts), false)
 		default:
 			return nil, fmt.Errorf("core: unknown expression %T", e)
 		}
+		if err != nil || e == nil {
+			return v, err
+		}
 	}
+}
+
+// more goes on with the parts of e that are left. If one is not simple, e needs a
+// frame, which it has already if framed is set. Otherwise e is finished.
+func (r *run) more(e Expr, left []Expr, env []Value, base int, framed bool) (Expr, []Value, Value, error) {
+	n, err := r.gather(left, env)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if n < len(left) {
+		if !framed {
+			r.frames = append(r.frames, frame{expr: e, env: env, base: base})
+		}
+		return left[n], env, nil, nil
+	}
+	if framed {
+		r.pop()
+	}
+	return r.finish(e, base)
+}
+
+// finish does what e says with its parts, which are all there.
+func (r *run) finish(e Expr, base int) (Expr, []Value, Value, error) {
+	parts := r.parts[base:]
+	defer r.drop(base)
+	switch x := e.(type) {
+	case *Call:
+		return r.apply(parts[0], parts[1:])
+	case *MakeTag:
+		if err := r.spend(1); err != nil {
+			return nil, nil, nil, err
+		}
+		return nil, nil, &Tagged{x.Tag, append([]Value(nil), parts...)}, nil
+	case *Op:
+		if err := r.spend(1); err != nil {
+			return nil, nil, nil, err
+		}
+		if x.Code == opAttempt {
+			return r.attempt(parts[0], parts[1], base)
+		}
+		v, err := ops[x.Code].run(r, parts)
+		return nil, nil, v, err
+	}
+	return nil, nil, nil, fmt.Errorf("core: unknown frame %T", e)
+}
+
+func (r *run) pop() {
+	top := len(r.frames) - 1
+	r.frames[top] = frame{}
+	r.frames = r.frames[:top]
 }
 
 func capture(env []Value, indexes []int) []Value {
@@ -224,88 +341,59 @@ func capture(env []Value, indexes []int) []Value {
 // resume gives v to the top frame. The result is either an expression to work
 // out next, or, if that is nil, a value.
 func (r *run) resume(v Value) (Expr, []Value, Value, error) {
-	top := len(r.frames) - 1
-	f := &r.frames[top]
-	pop := func() {
-		r.frames[top] = frame{}
-		r.frames = r.frames[:top]
-	}
+	f := r.frames[len(r.frames)-1]
 	switch x := f.expr.(type) {
 	case nil:
+		r.pop()
 		if f.attempt {
 			r.limit = f.outerLimit
-			pop()
 			return nil, nil, Tag(0, v), nil
 		}
-		args := f.done
-		pop()
-		return r.apply(v, args)
+		return r.apply(v, f.args)
 	case *Let:
-		env := f.env
-		pop()
-		return x.Body, bind(env, v), nil, nil
+		r.pop()
+		return x.Body, bind(f.env, v), nil, nil
 	case *Match:
-		env := f.env
-		pop()
-		return choose(x, env, v)
+		r.pop()
+		e, env, err := choose(x, f.env, v)
+		return e, env, nil, err
 	case *Call:
-		f.done = append(f.done, v)
-		if n := len(f.done); n <= len(x.Args) {
-			return x.Args[n-1], f.env, nil, nil
-		}
-		done := f.done
-		pop()
-		return r.apply(done[0], done[1:])
+		r.parts = append(r.parts, v)
+		return r.more(x, x.Args[len(r.parts)-f.base-1:], f.env, f.base, true)
 	case *MakeTag:
-		f.done = append(f.done, v)
-		if n := len(f.done); n < len(x.Fields) {
-			return x.Fields[n], f.env, nil, nil
-		}
-		done := f.done
-		pop()
-		return nil, nil, &Tagged{x.Tag, done}, r.spend(1)
+		r.parts = append(r.parts, v)
+		return r.more(x, x.Fields[len(r.parts)-f.base:], f.env, f.base, true)
 	case *Op:
-		f.done = append(f.done, v)
-		if n := len(f.done); n < len(x.Args) {
-			return x.Args[n], f.env, nil, nil
-		}
-		done := f.done
-		pop()
-		if err := r.spend(1); err != nil {
-			return nil, nil, nil, err
-		}
-		if x.Code == opAttempt {
-			return r.attempt(done[0], done[1])
-		}
-		v, err := ops[x.Code].run(r, done)
-		return nil, nil, v, err
+		r.parts = append(r.parts, v)
+		return r.more(x, x.Args[len(r.parts)-f.base:], f.env, f.base, true)
 	}
 	return nil, nil, nil, fmt.Errorf("core: unknown frame %T", f.expr)
 }
 
-func choose(m *Match, env []Value, v Value) (Expr, []Value, Value, error) {
+func choose(m *Match, env []Value, v Value) (Expr, []Value, error) {
 	switch v := v.(type) {
 	case *Tagged:
 		for _, c := range m.Cases {
 			if c.Number == nil && c.Tag == v.Tag && c.Fields == len(v.Fields) {
-				return c.Body, bind(env, v.Fields...), nil, nil
+				return c.Body, bind(env, v.Fields...), nil
 			}
 		}
 	case Number:
 		for _, c := range m.Cases {
 			if c.Number != nil && c.Number.Int.Cmp(v.Int) == 0 {
-				return c.Body, env, nil, nil
+				return c.Body, env, nil
 			}
 		}
 	}
 	if m.Else != nil {
-		return m.Else, env, nil, nil
+		return m.Else, env, nil
 	}
-	return nil, nil, nil, &Halt{NoCase}
+	return nil, nil, &Halt{NoCase}
 }
 
 // apply enters a function's body, or makes a function that waits for the rest of
-// its arguments. It pushes a frame only when there are arguments left over.
+// its arguments. It pushes a frame only when there are arguments left over. It does
+// not keep args itself.
 func (r *run) apply(v Value, args []Value) (Expr, []Value, Value, error) {
 	f, ok := v.(*Function)
 	if !ok {
@@ -317,7 +405,7 @@ func (r *run) apply(v Value, args []Value) (Expr, []Value, Value, error) {
 		return nil, nil, &Function{f.closure, f.index, applied}, r.spend(1)
 	}
 	if len(args) > missing {
-		r.frames = append(r.frames, frame{done: args[missing:]})
+		r.frames = append(r.frames, frame{args: append([]Value(nil), args[missing:]...)})
 		args = args[:missing]
 	}
 	c := f.closure
@@ -329,7 +417,7 @@ func (r *run) apply(v Value, args []Value) (Expr, []Value, Value, error) {
 	return f.member().Body, env, nil, nil
 }
 
-func (r *run) attempt(budget, f Value) (Expr, []Value, Value, error) {
+func (r *run) attempt(budget, f Value, base int) (Expr, []Value, Value, error) {
 	n, ok := budget.(Number)
 	if _, isFunction := f.(*Function); !ok || !isFunction {
 		return nil, nil, nil, &Halt{WrongKind}
@@ -340,7 +428,7 @@ func (r *run) attempt(budget, f Value) (Expr, []Value, Value, error) {
 	} else if n.Int.IsInt64() && n.Int.Int64() < math.MaxInt64-r.used {
 		own = r.used + n.Int.Int64()
 	}
-	r.frames = append(r.frames, frame{attempt: true, ownLimit: own, outerLimit: r.limit})
+	r.frames = append(r.frames, frame{attempt: true, base: base, ownLimit: own, outerLimit: r.limit})
 	r.limit = min(r.limit, own)
 	return r.apply(f, []Value{unit})
 }

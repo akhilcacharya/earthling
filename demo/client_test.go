@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/cookiejar"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -23,6 +25,9 @@ import (
 var binary string
 
 func TestMain(m *testing.M) {
+	if binary = os.Getenv("EARTHLING_BINARY"); binary != "" {
+		os.Exit(m.Run()) // the test of real networks has started us again
+	}
 	dir, err := os.MkdirTemp("", "earthling")
 	if err != nil {
 		panic(err)
@@ -46,11 +51,14 @@ type server struct {
 	cmd    *exec.Cmd
 	out    *os.File
 	status *node.Status
+
+	host  *host        // where it runs, if not here
+	local *http.Client // for talking to its page
 }
 
 func newServer(t *testing.T, name string, args ...string) *server {
 	t.Helper()
-	s := &server{t: t, dir: filepath.Join(t.TempDir(), name), args: args}
+	s := &server{t: t, dir: filepath.Join(t.TempDir(), name), args: args, local: http.DefaultClient}
 	s.do("init", s.dir)
 	return s
 }
@@ -76,7 +84,12 @@ func (s *server) start() {
 	if s.out, err = os.OpenFile(s.dir+".out", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err != nil {
 		s.t.Fatal(err)
 	}
-	s.cmd = exec.Command(binary, append([]string{"run", s.dir, "--web", "127.0.0.1:0", "--test-clock"}, s.args...)...)
+	args := append([]string{"run", s.dir, "--web", "127.0.0.1:0"}, s.args...)
+	if s.host == nil {
+		s.cmd = exec.Command(binary, append(args, "--test-clock")...)
+	} else {
+		s.cmd = s.host.command(binary, args...)
+	}
 	s.cmd.Stdout, s.cmd.Stderr = s.out, s.out
 	if err := s.cmd.Start(); err != nil {
 		s.t.Fatal(err)
@@ -137,22 +150,43 @@ func (s *server) memory() int64 {
 	return 0
 }
 
-// replay checks that the log alone gives the state the node has now.
-func (s *server) replay() {
+// copy copies the node's folder as it is now, without stopping the node.
+func (s *server) copy() string {
 	s.t.Helper()
-	live := s.now()
-	out := s.do("replay", s.dir)
-	for _, want := range []string{fmt.Sprintf("event %d\n", live.Event), "hash  " + live.Hash + "\n", fmt.Sprintf("cost  %d", live.Cost)} {
-		if !strings.Contains(out, want) {
-			s.t.Errorf("replay gave\n%s\nbut the live node has event %d, hash %s, cost %d", out, live.Event, live.Hash, live.Cost)
-			return
-		}
+	to := filepath.Join(s.t.TempDir(), "copy")
+	if err := os.CopyFS(to, onlyFiles{os.DirFS(s.dir)}); err != nil {
+		s.t.Fatal(err)
 	}
+	return to
+}
+
+// onlyFiles leaves out the store, which a replay does not read, and the socket.
+type onlyFiles struct{ fs.FS }
+
+func (f onlyFiles) ReadDir(name string) ([]fs.DirEntry, error) {
+	es, err := fs.ReadDir(f.FS, name)
+	return slices.DeleteFunc(es, func(e fs.DirEntry) bool {
+		return e.Name() == "store.db" || !e.IsDir() && !e.Type().IsRegular()
+	}), err
+}
+
+// sameAfterReplay says how the state that the log alone gives differs from the one
+// a live node had.
+func sameAfterReplay(dir string, live *node.Status) error {
+	out, err := command("replay", dir)
+	if err != nil {
+		return fmt.Errorf("%w: %s", err, out)
+	}
+	want := fmt.Sprintf("event %d\nhash  %s\ncost  %d", live.Event, live.Hash, live.Cost)
+	if out != want && !strings.HasPrefix(out, want+"\n") {
+		return fmt.Errorf("replay gave\n%s\nbut the live node had\n%s", out, want)
+	}
+	return nil
 }
 
 func (s *server) get(path string) string {
 	s.t.Helper()
-	r, err := http.Get("http://" + s.status.Web + path)
+	r, err := s.local.Get("http://" + s.status.Web + path)
 	if err != nil {
 		s.t.Fatal(err)
 	}
@@ -190,6 +224,7 @@ type screen struct {
 	View     *element
 	Stale    *int64
 	Notices  []string
+	Apps     []string
 }
 
 type element struct {
@@ -209,6 +244,9 @@ func (e *element) UnmarshalJSON(b []byte) error {
 }
 
 func (e *element) words() string {
+	if e == nil {
+		return ""
+	}
 	out := e.Text
 	for _, c := range e.Children {
 		out += c.words()
@@ -232,14 +270,24 @@ func (e *element) find(ok func(*element) bool) *element {
 type browser struct {
 	s    *server
 	conn *websocket.Conn
+	apps []string
 	screen
 	noticed []string
 }
 
 func (s *server) browse(app string) *browser {
 	s.t.Helper()
+	b := s.connect()
+	b.write(map[string]any{"open": app})
+	b.until("the first view of "+app, func() bool { return b.View != nil })
+	return b
+}
+
+// connect signs in and opens the socket.
+func (s *server) connect() *browser {
+	s.t.Helper()
 	jar, _ := cookiejar.New(nil)
-	client := &http.Client{Jar: jar}
+	client := &http.Client{Jar: jar, Transport: s.local.Transport}
 	r, err := client.Get(s.do("link", s.dir))
 	if err != nil {
 		s.t.Fatal(err)
@@ -258,12 +306,6 @@ func (s *server) browse(app string) *browser {
 	conn.SetReadLimit(1 << 24)
 	b := &browser{s: s, conn: conn}
 	s.t.Cleanup(func() { conn.CloseNow() })
-	b.write(map[string]any{"open": app})
-	for b.View == nil {
-		if err := b.read(); err != nil {
-			s.t.Fatalf("no first view of %s: %v\n%s", app, err, s.log())
-		}
-	}
 	return b
 }
 
@@ -287,7 +329,8 @@ func (b *browser) read() error {
 		return err
 	}
 	if m.App == "" {
-		return nil // the list of apps
+		b.apps = m.Apps
+		return nil
 	}
 	if m.View == nil {
 		m.View = b.View

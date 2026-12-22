@@ -19,8 +19,11 @@ toText time =
         seconds =
             Core.div time 1000
 
+        digit d =
+            Core.slice (String.toBytes "0123456789") d (d + 1)
+
         two n =
-            String.padLeft 2 '0' (String.fromInt n)
+            Core.cast (Core.join (digit (Core.div n 10)) (digit (Core.rem n 10)))
 
         -- Count years from March, so that leap days come last.
         z =

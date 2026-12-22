@@ -254,18 +254,21 @@ trim text =
 fromInt : Int -> String
 fromInt n =
     let
+        digit d =
+            Core.slice (toBytes "0123456789") d (d + 1)
+
         go rest done =
             if rest < 10 then
-                Bytes.fromInt 1 (48 + rest) :: done
+                Core.join (digit rest) done
 
             else
-                go (Core.div rest 10) (Bytes.fromInt 1 (48 + Core.rem rest 10) :: done)
+                go (Core.div rest 10) (Core.join (digit (Core.rem rest 10)) done)
     in
     if n < 0 then
         "-" ++ fromInt (-n)
 
     else
-        Core.cast (Bytes.concat (go n []))
+        Core.cast (go n Bytes.empty)
 
 
 toInt : String -> Maybe Int

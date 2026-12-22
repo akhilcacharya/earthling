@@ -1,0 +1,116 @@
+module Peers exposing (News(..), Peer, ask, everyone, from, isForPeers, read, request, Request(..), to, toAll)
+
+{-| Reaching other people's nodes through the network app. An app needs the grant
+`Talk network`.
+
+Messages arrive once and in order, however long the other node was away, at the app
+with the same name there.
+-}
+
+
+{-| A node its owner knows. The id never changes, and is the same everywhere. The
+name is what this node's owner calls it, so it means something only here.
+-}
+type alias Peer =
+    { id : Bytes, name : String }
+
+
+{-| `Everyone` holds this node itself first, then its peers. -}
+type News
+    = From Peer Value
+    | Everyone Peer (List Peer)
+
+
+{-| Send to one peer. -}
+to : Bytes -> Value -> Effect
+to id value =
+    Tell "network" (VVariant "Peers.To" [ VBytes id, value ])
+
+
+toAll : Value -> Effect
+toAll value =
+    Tell "network" (VVariant "Peers.ToAll" [ value ])
+
+
+{-| Ask who the peers are. The answer comes as `Everyone`, now and whenever it
+changes.
+-}
+ask : Effect
+ask =
+    Tell "network" (VVariant "Peers.Ask" [])
+
+
+{-| Make sense of `Told "network" value`. -}
+read : Value -> Maybe News
+read value =
+    case value of
+        VVariant "Peers.From" [ who, inner ] ->
+            Maybe.map (\peer -> From peer inner) (readPeer who)
+
+        VVariant "Peers.Everyone" [ me, VList peers ] ->
+            Maybe.map (\own -> Everyone own (List.filterMap readPeer peers)) (readPeer me)
+
+        _ ->
+            Nothing
+
+
+
+-- FOR THE NETWORK APP
+
+
+type Request
+    = To Bytes Value
+    | ToAll Value
+    | Ask
+
+
+request : Value -> Maybe Request
+request value =
+    case value of
+        VVariant "Peers.To" [ VBytes id, inner ] ->
+            Just (To id inner)
+
+        VVariant "Peers.ToAll" [ inner ] ->
+            Just (ToAll inner)
+
+        VVariant "Peers.Ask" [] ->
+            Just Ask
+
+        _ ->
+            Nothing
+
+
+from : Peer -> Value -> Value
+from peer inner =
+    VVariant "Peers.From" [ writePeer peer, inner ]
+
+
+everyone : Peer -> List Peer -> Value
+everyone me peers =
+    VVariant "Peers.Everyone" [ writePeer me, VList (List.map writePeer peers) ]
+
+
+{-| Whether a value would be taken for one of those above. -}
+isForPeers : Value -> Bool
+isForPeers value =
+    case value of
+        VVariant name _ ->
+            String.startsWith "Peers." name
+
+        _ ->
+            False
+
+
+writePeer : Peer -> Value
+writePeer peer =
+    VList [ VBytes peer.id, VText peer.name ]
+
+
+readPeer : Value -> Maybe Peer
+readPeer value =
+    case value of
+        VList [ VBytes id, VText name ] ->
+            Just { id = id, name = name }
+
+        _ ->
+            Nothing

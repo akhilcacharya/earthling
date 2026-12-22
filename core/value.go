@@ -48,7 +48,20 @@ func (*Tagged) isValue()   {}
 func (*Function) isValue() {}
 func (Box) isValue()       {}
 
-func Int(n int64) Number { return Number{big.NewInt(n)} }
+// small holds the numbers used most, so that they need not be made each time.
+var small = func() (ns [1024]Number) {
+	for i := range ns {
+		ns[i] = Number{big.NewInt(int64(i))}
+	}
+	return ns
+}()
+
+func Int(n int64) Number {
+	if n >= 0 && n < int64(len(small)) {
+		return small[n]
+	}
+	return Number{big.NewInt(n)}
+}
 
 func Tag(tag uint32, fields ...Value) *Tagged { return &Tagged{tag, fields} }
 
@@ -62,6 +75,17 @@ func Bool(b bool) *Tagged {
 var unit = Tag(0)
 
 func newClosure(members []Member, captures []Value) *closure {
+	if len(members) == 1 { // almost always, so make it in one piece
+		one := &struct {
+			c    closure
+			f    Function
+			self [1]Value
+		}{}
+		one.f.closure = &one.c
+		one.self[0] = &one.f
+		one.c = closure{members, captures, one.self[:]}
+		return &one.c
+	}
 	c := &closure{members: members, captures: captures}
 	c.selves = make([]Value, len(members))
 	for i := range members {

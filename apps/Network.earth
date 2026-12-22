@@ -1,44 +1,99 @@
 module Network exposing (app)
 
-{-| Talks to peers. Another app sends to every peer with `Tell "network" value`,
-and gets what the same app on a peer sent as `Told "network" value`.
+{-| Talks to peers. Another app sends to every peer with `Tell "network" value`, and
+gets what the same app on a peer sent as `Told "network" value`. With the module
+`Peers` it can also send to one peer, and learn who sent what.
 
-A node is known by the hash of its first public key. Invitations are the only way
-in. Messages are numbered, kept until acknowledged, and handed on once, in order.
+A node is known by the hash of its first public key, for good. Invitations are the
+only way in. Messages are cut into parts that fit a packet anywhere. Parts are
+numbered, kept until acknowledged, and put together again once, in order.
+
+A packet goes straight to a peer where that works. Otherwise it goes through a relay,
+which is a peer of both that has agreed to pass packets on, and which cannot read
+them.
 -}
 
+import Keys
 import Noise
 
 
 type alias Model =
     { secret : Bytes
+    , history : Keys.History
+    , oldSeals : List Bytes
+    , about : Int
+    , name : String
     , address : String
+    , relay : Bytes
+    , relaying : Bool
+    , nameTyped : String
+    , addressTyped : String
     , accepting : String
+    , recovering : String
     , invitation : String
+    , recovery : String
     , tokens : List Bytes
     , peers : List Peer
+    , watchers : List String
+    , timerAt : Int
+    , keepAt : Int
+    , keeps : Int
+    , removing : Bytes
     , problem : String
     }
 
 
+{-| Everything about one peer.
+
+  - `called` is the name this node's owner gave it, and `says` its own suggestion.
+  - `mine` and `theirs` are ids for the two ends of the numbering. An end that has
+    lost its memory comes with a new one, and the numbers start again.
+  - `told` is how far this peer is known to have heard about us, counted in `about`,
+    and `knows` how many of our key changes it holds.
+  - `sentTo` is the last part that is on its way. Beyond it nothing was sent yet.
+
+-}
 type alias Peer =
-    { name : Bytes
-    , signKey : Bytes
+    { id : Bytes
+    , called : String
+    , says : String
+    , history : Keys.History
     , sealKey : Bytes
-    , address : String
+    , disputed : Bool
     , token : Bytes
+    , address : String
+    , seenAt : String
+    , relay : Bytes
+    , route : Way
+    , mine : Bytes
+    , theirs : Bytes
+    , told : Int
+    , knows : Int
+    , heardAbout : Int
     , sentUpTo : Int
-    , outbox : List Letter
+    , sentTo : Int
+    , wentBack : Int
+    , outbox : List Part
     , received : Int
+    , partial : List (Box Bytes)
+    , asking : Bool
     , tries : Int
+    , nextTry : Int
     , calls : List Call
     , sessions : List Session
     }
 
 
-{-| A numbered message: which app it is for, and what it says. -}
-type alias Letter =
-    { number : Int, channel : String, value : Value }
+type Way
+    = Direct String
+    | Through Bytes
+
+
+{-| `kind` is 1 for the first part of a message, 2 for the last, 3 for both and 0 for
+neither.
+-}
+type alias Part =
+    { number : Int, kind : Int, bytes : Box Bytes }
 
 
 {-| A handshake we started and have had no answer to. -}
@@ -46,27 +101,77 @@ type alias Call =
     { id : Bytes, started : Noise.Started }
 
 
-{-| Keys agreed with a peer. A session it started is used for sending only once
-something has come through it, as the first message could be an old copy.
+{-| Keys agreed with a peer. One that the peer started is used for sending, and its
+`card` believed, only once something has come through it, as the first message could
+be an old copy. `recent` holds the newest packet numbers, as packets may overtake
+each other.
 -}
 type alias Session =
-    { id : Bytes, keys : Noise.Keys, proven : Bool, used : Int, seen : Int }
+    { id : Bytes, keys : Noise.Keys, proven : Bool, card : Value, used : Int, seen : Int, recent : List Int, since : Time }
+
+
+{-| What a node says about itself, checked against its keys. -}
+type alias Card =
+    { history : Keys.History, sealKey : Bytes, address : String, relay : Bytes, name : String, life : Bytes, about : Int, heard : Int }
+
+
+{-| An event part way through: effects with the newest first, and a count that makes
+every secret drawn from the event's random bytes a different one.
+-}
+type alias Step =
+    { model : Model, effects : List Effect, now : Time, random : Bytes, drawn : Int }
 
 
 type Msg
     = Begin
-    | AddressChanged String
-    | AcceptingChanged String
-    | InviteClicked
-    | AcceptClicked
+    | Awake
+    | Due
     | Arrived String Bytes
     | Outgoing String Value
-    | Retry
+    | NameTyped String
+    | AddressTyped String
+    | SaveClicked
+    | AcceptingTyped String
+    | InviteClicked
+    | AcceptClicked
+    | PeerRenamed Bytes String
+    | RelayClicked Bytes
+    | PassingClicked
+    | RemoveClicked Bytes
+    | ReallyRemoveClicked Bytes
+    | ChangeKeysClicked
+    | RecoveryClicked
+    | RecoveryKept
+    | RecoveringTyped String
+    | RecoverClicked
 
 
 app : App Model Msg
 app =
-    { init = { secret = Bytes.empty, address = "", accepting = "", invitation = "", tokens = [], peers = [], problem = "" }
+    { init =
+        { secret = Bytes.empty
+        , history = Keys.start Bytes.empty
+        , oldSeals = []
+        , about = 1
+        , name = ""
+        , address = ""
+        , relay = Bytes.empty
+        , relaying = False
+        , nameTyped = ""
+        , addressTyped = ""
+        , accepting = ""
+        , recovering = ""
+        , invitation = ""
+        , recovery = ""
+        , tokens = []
+        , peers = []
+        , watchers = []
+        , timerAt = 0
+        , keepAt = 0
+        , keeps = 0
+        , removing = Bytes.empty
+        , problem = ""
+        }
     , incoming = incoming
     , update = update
     , view = view
@@ -80,14 +185,17 @@ incoming event =
         Started ->
             Just Begin
 
-        Packet from bytes ->
-            Just (Arrived from bytes)
+        Woke ->
+            Just Awake
+
+        Packet source bytes ->
+            Just (Arrived source bytes)
 
         Told channel value ->
             Just (Outgoing channel value)
 
-        Timer "retry" ->
-            Just Retry
+        Timer "next" ->
+            Just Due
 
         _ ->
             Nothing
@@ -95,94 +203,230 @@ incoming event =
 
 update : Context -> Msg -> Model -> ( Model, List Effect )
 update context msg model =
+    let
+        done =
+            { model = model, effects = [], now = context.time, random = context.random, drawn = 0 }
+                |> act msg
+                |> urgeAll
+                |> schedule
+    in
+    ( done.model, List.reverse done.effects )
+
+
+act : Msg -> Step -> Step
+act msg step =
+    let
+        model =
+            step.model
+
+        set new =
+            { step | model = new }
+
+        problem words =
+            set { model | problem = words }
+    in
     case msg of
         Begin ->
-            ( { model | secret = context.random }, [] )
-
-        AddressChanged address ->
-            ( { model | address = address }, [] )
-
-        AcceptingChanged text ->
-            ( { model | accepting = text }, [] )
-
-        InviteClicked ->
             let
-                token =
-                    Bytes.left 16 context.random
+                ( secret, next ) =
+                    draw step
             in
-            if String.trim model.address == "" then
-                ( { model | problem = "First say where others can reach this node, such as 203.0.113.5:7000." }, [] )
+            { next | model = { model | secret = secret, history = Keys.start (Sign.public secret) } }
 
-            else
-                ( { model | tokens = List.take 20 (token :: model.tokens), invitation = writeInvitation model token, problem = "" }, [] )
+        Awake ->
+            -- What came before may have been restored from a copy, and no key may
+            -- ever seal two things under one number. So agree on new keys.
+            set { model | timerAt = 0, keepAt = 0, peers = List.map (\peer -> { peer | sessions = [], calls = [], asking = True, tries = 0, nextTry = 0 }) model.peers }
 
-        AcceptClicked ->
-            case readInvitation (String.trim model.accepting) of
-                Nothing ->
-                    ( { model | problem = "That is not an invitation." }, [] )
+        Due ->
+            due { step | model = { model | timerAt = 0 } }
 
-                Just peer ->
-                    if peer.name == nameOf model then
-                        ( { model | problem = "That invitation is your own." }, [] )
-
-                    else if List.any (\p -> p.name == peer.name) model.peers then
-                        ( { model | problem = "You already know this node.", accepting = "" }, [] )
-
-                    else
-                        send context { model | peers = model.peers ++ [ peer ], accepting = "", problem = "" }
+        Arrived source bytes ->
+            arrive (Direct source) bytes step
 
         Outgoing channel value ->
-            if Bytes.length (Value.toBytes value) > largest then
-                ( { model | problem = "A message from " ++ channel ++ " was too large to send." }, [] )
+            outgoing channel value step
+
+        NameTyped text ->
+            set { model | nameTyped = String.left 40 text }
+
+        AddressTyped text ->
+            set { model | addressTyped = String.left 120 text }
+
+        SaveClicked ->
+            saveSettings step
+
+        AcceptingTyped text ->
+            set { model | accepting = text }
+
+        RecoveringTyped text ->
+            set { model | recovering = text }
+
+        InviteClicked ->
+            invite step
+
+        AcceptClicked ->
+            accept step
+
+        PeerRenamed id text ->
+            step |> changePeer id (\peer -> { peer | called = String.left 40 text }) |> announce
+
+        RelayClicked id ->
+            set { model | relay = id, about = model.about + 1 }
+
+        PassingClicked ->
+            set { model | relaying = not model.relaying }
+
+        RemoveClicked id ->
+            set { model | removing = id }
+
+        ReallyRemoveClicked id ->
+            { step
+                | model =
+                    { model
+                        | peers = List.filter (\peer -> peer.id /= id) model.peers
+                        , removing = Bytes.empty
+                        , relay =
+                            if model.relay == id then
+                                Bytes.empty
+
+                            else
+                                model.relay
+                    }
+            }
+                |> announce
+
+        ChangeKeysClicked ->
+            if Keys.size model.history >= 60 then
+                problem "This node has changed its keys as often as it can."
 
             else
-                send context { model | peers = List.map (post channel value) model.peers }
+                changeKeys step
 
-        Retry ->
-            send context { model | peers = List.map (\peer -> { peer | tries = peer.tries + 1 }) model.peers }
+        RecoveryClicked ->
+            if Keys.size model.history >= 60 then
+                problem "This node has changed its keys as often as it can."
 
-        Arrived from bytes ->
-            arrive context from bytes model
+            else
+                makeRecovery step
 
+        RecoveryKept ->
+            set { model | recovery = "" }
 
-{-| The most bytes of messages in one packet. -}
-largest : Int
-largest =
-    30000
-
-
-post : String -> Value -> Peer -> Peer
-post channel value peer =
-    { peer
-        | sentUpTo = peer.sentUpTo + 1
-        , outbox = peer.outbox ++ [ { number = peer.sentUpTo + 1, channel = channel, value = value } ]
-    }
+        RecoverClicked ->
+            recover step
 
 
 
--- IDENTITY
+-- SMALL HELPERS
+
+
+{-| A new secret of 32 random bytes. -}
+draw : Step -> ( Bytes, Step )
+draw step =
+    ( Hash.hmac step.random (Bytes.fromInt 4 step.drawn), { step | drawn = step.drawn + 1 } )
+
+
+emit : Effect -> Step -> Step
+emit effect step =
+    { step | effects = effect :: step.effects }
+
+
+find : Bytes -> Model -> Maybe Peer
+find id model =
+    List.head (List.filter (\peer -> peer.id == id) model.peers)
+
+
+changePeer : Bytes -> (Peer -> Peer) -> Step -> Step
+changePeer id change step =
+    let
+        model =
+            step.model
+
+        one peer =
+            if peer.id == id then
+                change peer
+
+            else
+                peer
+    in
+    { step | model = { model | peers = List.map one model.peers } }
+
+
+put : Peer -> Step -> Step
+put peer step =
+    changePeer peer.id (always peer) step
+
+
+{-| Do something for the peer as it is now, if it is still there. -}
+withPeer : Bytes -> (Peer -> Step -> Step) -> Step -> Step
+withPeer id use step =
+    case find id step.model of
+        Just peer ->
+            use peer step
+
+        Nothing ->
+            step
+
+
+proven : Peer -> Maybe Session
+proven peer =
+    List.head (List.filter .proven peer.sessions)
+
+
+{-| The part this peer is known to have received last. -}
+acked : Peer -> Int
+acked peer =
+    case peer.outbox of
+        part :: _ ->
+            part.number - 1
+
+        [] ->
+            peer.sentUpTo
+
+
+isWaiting : Model -> Peer -> Bool
+isWaiting model peer =
+    not peer.disputed && (peer.asking || peer.told < model.about || not (List.isEmpty peer.outbox))
+
+
+{-| How long to wait for an answer before trying again, in milliseconds: half a
+second at first, then twice as long each time up to five minutes, and an hour once
+the peer has been away for long.
+-}
+pause : Int -> Int
+pause tries =
+    if tries > 24 then
+        3600000
+
+    else
+        min 300000 (500 * 2 ^ min 10 tries)
+
+
+
+-- NAMES AND KEYS
+
+
+ownId : Model -> Bytes
+ownId model =
+    Keys.nameOf model.history
 
 
 {-| The key for sealing comes from the same secret as the key for signing. -}
-sealSecret : Model -> Bytes
-sealSecret model =
-    Hash.hmac model.secret (Bytes.fromString "earthling seal key")
+sealSecret : Bytes -> Bytes
+sealSecret secret =
+    Hash.hmac secret (Bytes.fromString "earthling seal key")
 
 
-nameOf : Model -> Bytes
-nameOf model =
-    Hash.sha256 (Sign.public model.secret)
-
-
-{-| Signed to show that a sealing key belongs to a name. -}
+{-| Signed to show that a sealing key belongs to a signing key. -}
 claim : Bytes -> Bytes
 claim sealKey =
     Bytes.fromString "earthling peer" ++ sealKey
 
 
-{-| The first 32 bits of a name as four syllables, for people to read out. -}
+{-| The first 32 bits of an id as four syllables, for people to read out. -}
 spoken : Bytes -> String
-spoken name =
+spoken id =
     let
         pick n alphabet =
             Bytes.slice n (n + 1) (Bytes.fromString alphabet)
@@ -191,57 +435,626 @@ spoken name =
             pick (byte // 16) "bdfghjklmnprstvz" ++ pick (modBy 4 (byte // 4)) "aeio" ++ pick (modBy 4 byte) "lnrs"
     in
     [ 0, 1, 2, 3 ]
-        |> List.map (\i -> Maybe.withDefault "" (Bytes.toString (syllable (Bytes.at i name))))
+        |> List.map (\i -> Maybe.withDefault "" (Bytes.toString (syllable (Bytes.at i id))))
         |> String.join "-"
 
 
-writeInvitation : Model -> Bytes -> String
-writeInvitation model token =
+{-| What to call a peer. A name it chose itself never stands for two nodes. -}
+titleOf : Model -> Peer -> String
+titleOf model peer =
+    if String.trim peer.called /= "" then
+        String.trim peer.called
+
+    else if peer.says == "" then
+        spoken peer.id
+
+    else if List.any (\other -> other.id /= peer.id && (other.says == peer.says || other.called == peer.says)) model.peers || peer.says == model.name then
+        peer.says ++ " (" ++ spoken peer.id ++ ")"
+
+    else
+        peer.says
+
+
+ownTitle : Model -> String
+ownTitle model =
+    if model.name == "" then
+        spoken (ownId model)
+
+    else
+        model.name
+
+
+{-| Tell the apps that asked who the peers are. -}
+announce : Step -> Step
+announce step =
+    List.foldl (\watcher so -> emit (Tell watcher (roster so.model)) so) step step.model.watchers
+
+
+roster : Model -> Value
+roster model =
+    Peers.everyone { id = ownId model, name = ownTitle model }
+        (List.map (\peer -> { id = peer.id, name = titleOf model peer }) model.peers)
+
+
+changeKeys : Step -> Step
+changeKeys step =
     let
-        value =
+        ( secret, next ) =
+            draw step
+
+        model =
+            next.model
+
+        history =
+            Keys.extend { secret = model.secret, byRecovery = False, key = Sign.public secret, recovery = Keys.currentRecovery model.history } model.history
+    in
+    { next
+        | model =
+            { model
+                | secret = secret
+                , history = history
+                , oldSeals = List.take 8 (sealSecret model.secret :: model.oldSeals)
+                , about = model.about + 1
+                , invitation = ""
+                , problem = "This node has new keys. Each peer hears of them by itself."
+                , peers = List.map (\peer -> { peer | calls = [] }) model.peers
+            }
+    }
+
+
+
+-- RECOVERY
+
+
+{-| Agree with ourselves on a key that may replace the main one, once. -}
+makeRecovery : Step -> Step
+makeRecovery step =
+    let
+        ( secret, next ) =
+            draw step
+
+        model =
+            next.model
+
+        history =
+            Keys.extend { secret = model.secret, byRecovery = False, key = Sign.public model.secret, recovery = Sign.public secret } model.history
+
+        contact peer =
+            VList [ Keys.codec.encode peer.history, VBytes peer.sealKey, VText (firstAddress peer), VBytes peer.relay, VText (titleOf model peer) ]
+
+        firstAddress peer =
+            if peer.address == "" then
+                peer.seenAt
+
+            else
+                peer.address
+
+        text =
             VList
-                [ VBytes (Sign.public model.secret)
-                , VBytes (Seal.public (sealSecret model))
-                , VText (String.trim model.address)
-                , VBytes token
+                [ VBytes secret
+                , Keys.codec.encode history
+                , VText model.name
+                , VBytes model.relay
+                , VList (List.map contact (List.filter (\peer -> not peer.disputed) model.peers))
                 ]
     in
-    "earthling:" ++ Bytes.toHex (Value.toBytes value)
+    { next
+        | model =
+            { model
+                | history = history
+                , about = model.about + 1
+                , problem = ""
+                , recovery = "earthling-recovery:" ++ Bytes.toHex (Value.toBytes text)
+            }
+    }
 
 
-readInvitation : String -> Maybe Peer
-readInvitation link =
-    case String.split ":" link of
-        [ "earthling", hex ] ->
-            case Maybe.andThen Value.fromBytes (Bytes.fromHex hex) of
-                Just (VList [ VBytes signKey, VBytes sealKey, VText address, VBytes token ]) ->
-                    if Bytes.length sealKey == 32 && Bytes.length signKey == 32 then
-                        Just (newPeer signKey sealKey address token)
+{-| Carry on as a node that was lost. -}
+recover : Step -> Step
+recover step =
+    let
+        model =
+            step.model
 
-                    else
-                        Nothing
+        problem words =
+            { step | model = { model | problem = words } }
+
+        recoverPeer value ( peers, so ) =
+            case value of
+                VList [ saved, VBytes sealKey, VText address, VBytes relay, VText name ] ->
+                    case Keys.codec.decode saved of
+                        Ok history ->
+                            if Keys.valid history && Bytes.length sealKey == 32 then
+                                let
+                                    ( peer, next ) =
+                                        newPeer history sealKey address so
+                                in
+                                ( { peer | relay = relay, called = name, asking = True } :: peers, next )
+
+                            else
+                                ( peers, so )
+
+                        Err _ ->
+                            ( peers, so )
 
                 _ ->
-                    Nothing
+                    ( peers, so )
+    in
+    if not (List.isEmpty model.peers) then
+        problem "Only a new node with no peers can take over from a lost one."
+
+    else
+        case readText "earthling-recovery" model.recovering of
+            Just (VList [ VBytes recoverySecret, saved, VText name, VBytes relay, VList contacts ]) ->
+                case Keys.codec.decode saved of
+                    Ok history ->
+                        if Bytes.length recoverySecret == 32 && Keys.valid history && Sign.public recoverySecret == Keys.currentRecovery history then
+                            let
+                                ( secret, drawnStep ) =
+                                    draw step
+
+                                ( peers, next ) =
+                                    List.foldr recoverPeer ( [], drawnStep ) contacts
+                            in
+                            announce
+                                { next
+                                    | model =
+                                        { model
+                                            | secret = secret
+                                            , history = Keys.extend { secret = recoverySecret, byRecovery = True, key = Sign.public secret, recovery = Bytes.empty } history
+                                            , name = name
+                                            , nameTyped = name
+                                            , relay = relay
+                                            , peers = peers
+                                            , recovering = ""
+                                            , invitation = ""
+                                            , tokens = []
+                                            , problem = "This node has taken over. The recovery key is used up, so make a new one."
+                                        }
+                                }
+
+                        else
+                            problem "This recovery key does not fit its node."
+
+                    Err _ ->
+                        problem "That is not a recovery key."
+
+            _ ->
+                problem "That is not a recovery key."
+
+
+
+-- INVITATIONS
+
+
+saveSettings : Step -> Step
+saveSettings step =
+    let
+        model =
+            step.model
+
+        name =
+            String.trim model.nameTyped
+
+        address =
+            String.trim model.addressTyped
+    in
+    if name == model.name && address == model.address then
+        step
+
+    else
+        announce { step | model = { model | name = name, address = address, about = model.about + 1, keepAt = 0, problem = "" } }
+
+
+invite : Step -> Step
+invite old =
+    let
+        ( random, step ) =
+            draw (saveSettings old)
+
+        model =
+            step.model
+
+        token =
+            Bytes.left 16 random
+
+        text =
+            VList
+                [ Keys.codec.encode model.history
+                , VBytes (Seal.public (sealSecret model.secret))
+                , VText model.address
+                , VBytes model.relay
+                , VBytes token
+                , VText model.name
+                ]
+    in
+    if model.address == "" && Bytes.isEmpty model.relay then
+        { step | model = { model | problem = "First say where others can reach this node, such as 203.0.113.5:7000. If they cannot, let the other node make the invitation, or choose a relay." } }
+
+    else
+        { step | model = { model | tokens = List.take 20 (token :: model.tokens), invitation = "earthling:" ++ Bytes.toHex (Value.toBytes text), problem = "" } }
+
+
+readText : String -> String -> Maybe Value
+readText kind text =
+    case String.split ":" (String.trim text) of
+        [ before, hex ] ->
+            if before == kind then
+                Maybe.andThen Value.fromBytes (Bytes.fromHex hex)
+
+            else
+                Nothing
 
         _ ->
             Nothing
 
 
-newPeer : Bytes -> Bytes -> String -> Bytes -> Peer
-newPeer signKey sealKey address token =
-    { name = Hash.sha256 signKey
-    , signKey = signKey
-    , sealKey = sealKey
-    , address = address
-    , token = token
-    , sentUpTo = 0
-    , outbox = []
-    , received = 0
-    , tries = 0
-    , calls = []
-    , sessions = []
-    }
+accept : Step -> Step
+accept step =
+    let
+        model =
+            step.model
+
+        problem words =
+            { step | model = { model | problem = words } }
+
+        add peer next =
+            let
+                known =
+                    next.model
+            in
+            announce { next | model = { known | peers = known.peers ++ [ peer ], accepting = "", problem = "" } }
+
+        again peer next =
+            let
+                known =
+                    next.model
+            in
+            put peer { next | model = { known | accepting = "", problem = "" } }
+    in
+    case readText "earthling" model.accepting of
+        Just (VList [ saved, VBytes sealKey, VText address, VBytes relay, VBytes token, VText name ]) ->
+            case Keys.codec.decode saved of
+                Ok history ->
+                    if Bytes.length sealKey /= 32 || not (Keys.valid history) then
+                        problem "That is not an invitation."
+
+                    else if Keys.nameOf history == ownId model then
+                        problem "That invitation is your own."
+
+                    else if address == "" && find relay model == Nothing then
+                        problem ("That node can only be reached through " ++ spoken relay ++ ", which this node does not know. Get an invitation from there first.")
+
+                    else
+                        case find (Keys.nameOf history) model of
+                            Just peer ->
+                                -- It may have removed us, or have lost everything since.
+                                if Keys.compare peer.history history == Keys.Disputed || Keys.compare peer.history history == Keys.Older then
+                                    problem "This invitation has other keys than the node you know. Remove that node first if you are sure."
+
+                                else
+                                    again { peer | history = history, sealKey = sealKey, token = token, address = address, relay = relay, disputed = False, asking = True, tries = 0, nextTry = 0, sessions = [], calls = [] } step
+
+                            Nothing ->
+                                let
+                                    ( peer, next ) =
+                                        newPeer history sealKey address step
+                                in
+                                add { peer | relay = relay, token = token, says = String.left 40 name, asking = True } next
+
+                Err _ ->
+                    problem "That is not an invitation."
+
+        _ ->
+            problem "That is not an invitation."
+
+
+newPeer : Keys.History -> Bytes -> String -> Step -> ( Peer, Step )
+newPeer history sealKey address step =
+    let
+        ( life, next ) =
+            draw step
+    in
+    ( { id = Keys.nameOf history
+      , called = ""
+      , says = ""
+      , history = history
+      , sealKey = sealKey
+      , disputed = False
+      , token = Bytes.empty
+      , address = address
+      , seenAt = ""
+      , relay = Bytes.empty
+      , route = Direct address
+      , mine = Bytes.left 16 life
+      , theirs = Bytes.empty
+      , told = 0
+      , knows = 0
+      , heardAbout = 0
+      , sentUpTo = 0
+      , sentTo = 0
+      , wentBack = -1
+      , outbox = []
+      , received = 0
+      , partial = []
+      , asking = False
+      , tries = 0
+      , nextTry = 0
+      , calls = []
+      , sessions = []
+      }
+    , next
+    )
+
+
+
+-- MESSAGES FROM APPS
+
+
+{-| The most bytes of a message in one part. -}
+partSize : Int
+partSize =
+    900
+
+
+{-| The most parts in one message, which makes it about 60 kB. An app must be able to
+read the whole of one within its budget, whatever characters it holds.
+-}
+mostParts : Int
+mostParts =
+    70
+
+
+outgoing : String -> Value -> Step -> Step
+outgoing channel value step =
+    let
+        model =
+            step.model
+
+        everyone =
+            List.map .id model.peers
+    in
+    case Peers.request value of
+        Just (Peers.To id inner) ->
+            post channel 1 inner [ id ] step
+
+        Just (Peers.ToAll inner) ->
+            post channel 1 inner everyone step
+
+        Just Peers.Ask ->
+            let
+                watchers =
+                    if List.member channel model.watchers then
+                        model.watchers
+
+                    else
+                        channel :: model.watchers
+            in
+            emit (Tell channel (roster model)) { step | model = { model | watchers = watchers } }
+
+        Nothing ->
+            post channel 0 value everyone step
+
+
+{-| Put a message in the outbox of some peers. `kind` is 1 if the app there wants to
+know who it came from.
+-}
+post : String -> Int -> Value -> List Bytes -> Step -> Step
+post channel kind value ids step =
+    let
+        bytes =
+            Value.toBytes (VList [ VText channel, VInt kind, value ])
+
+        count =
+            (Bytes.length bytes + partSize - 1) // partSize
+
+        cut i =
+            { place = i
+            , kind =
+                (if i == 0 then
+                    1
+
+                 else
+                    0
+                )
+                    + (if i == count - 1 then
+                        2
+
+                       else
+                        0
+                      )
+            , bytes = Box.put (Bytes.slice (i * partSize) (min (Bytes.length bytes) ((i + 1) * partSize)) bytes)
+            }
+
+        pieces =
+            List.map cut (List.range 0 (count - 1))
+
+        add peer =
+            { peer
+                | sentUpTo = peer.sentUpTo + count
+                , outbox = peer.outbox ++ List.map (\piece -> { number = peer.sentUpTo + 1 + piece.place, kind = piece.kind, bytes = piece.bytes }) pieces
+            }
+
+        model =
+            step.model
+    in
+    if count > mostParts then
+        { step | model = { model | problem = "A message from " ++ channel ++ " was too large to send." } }
+
+    else
+        List.foldl (\id so -> changePeer id add so) step ids
+
+
+
+-- CARDS
+
+
+{-| What we say about ourselves to one peer. It leaves out the key changes the peer
+already holds, unless there has been no answer for a while.
+-}
+writeCard : Model -> Peer -> Value
+writeCard model peer =
+    let
+        skip =
+            if peer.tries >= 4 then
+                0
+
+            else
+                peer.knows
+
+        sealKey =
+            Seal.public (sealSecret model.secret)
+    in
+    VList
+        [ VBytes model.history.first
+        , VInt skip
+        , VList (List.map Keys.writeChange (List.drop skip model.history.changes))
+        , VBytes sealKey
+        , VBytes (Sign.sign model.secret (claim sealKey))
+        , VText model.address
+        , VBytes model.relay
+        , VText model.name
+        , VBytes peer.mine
+        , VInt model.about
+        , VInt peer.heardAbout
+        ]
+
+
+{-| The id a card speaks for, before anything is checked. -}
+cardId : Value -> Bytes
+cardId value =
+    case value of
+        VList ((VBytes first) :: _) ->
+            Hash.sha256 first
+
+        _ ->
+            Bytes.empty
+
+
+{-| Read a card and check every signature that is new to us. `held` is the history
+of keys we know for that node.
+-}
+readCard : Maybe Keys.History -> Value -> Maybe Card
+readCard held value =
+    case value of
+        VList [ VBytes first, VInt skip, VList changes, VBytes sealKey, VBytes proof, VText address, VBytes relay, VText name, VBytes life, VInt about, VInt heard ] ->
+            let
+                before =
+                    Maybe.withDefault [] (Maybe.map .changes held)
+
+                history =
+                    { first = first
+                    , changes = List.take skip before ++ List.filterMap identity (List.indexedMap (\i one -> Keys.readChange (skip + i + 1) one) changes)
+                    }
+
+                isKnown =
+                    case held of
+                        Just known ->
+                            Keys.compare known history == Keys.Same
+
+                        Nothing ->
+                            False
+            in
+            if skip < 0 || skip > List.length before || Keys.size history /= skip + List.length changes || Bytes.length sealKey /= 32 || Bytes.length life /= 16 then
+                Nothing
+
+            else if not (isKnown || Keys.valid history) || not (Sign.verify (Keys.currentKey history) (claim sealKey) proof) then
+                Nothing
+
+            else
+                Just
+                    { history = history
+                    , sealKey = sealKey
+                    , address = String.left 120 address
+                    , relay = relay
+                    , name = String.left 40 (String.trim name)
+                    , life = life
+                    , about = about
+                    , heard = heard
+                    }
+
+        _ ->
+            Nothing
+
+
+type Meeting
+    = Known Peer
+    | Changed Peer
+    | Refused Peer
+
+
+{-| Compare the keys on a card with the ones we hold. The signatures speak for
+themselves, so this is safe even if the card is an old copy.
+-}
+meet : Card -> Peer -> Meeting
+meet card peer =
+    case Keys.compare peer.history card.history of
+        Keys.Same ->
+            if peer.disputed then
+                Refused peer
+
+            else
+                Known { peer | sealKey = card.sealKey }
+
+        Keys.Newer ->
+            -- Whoever holds the old keys may hold the sessions made with them too.
+            Changed { peer | history = card.history, sealKey = card.sealKey, disputed = False, sessions = [], calls = [], asking = True, tries = 0, nextTry = 0 }
+
+        Keys.Older ->
+            Refused peer
+
+        Keys.Disputed ->
+            Refused { peer | disputed = True, sessions = [], calls = [], asking = False }
+
+
+{-| Believe the rest of a card, which must have come from the peer just now. -}
+believe : Model -> Card -> Peer -> Peer
+believe model card peer =
+    let
+        isNewLife =
+            card.life /= peer.theirs && not (Bytes.isEmpty peer.theirs)
+
+        restarted =
+            if isNewLife then
+                { peer
+                    | received = 0
+                    , partial = []
+                    , outbox = numberFrom 1 peer.outbox
+                    , sentUpTo = List.length peer.outbox
+                    , sentTo = 0
+                    , wentBack = -1
+                    , sessions = []
+                    , told = 0
+                    , knows = 0
+                }
+
+            else
+                peer
+
+        heard =
+            hearsOf model card.heard { restarted | theirs = card.life }
+    in
+    if isNewLife || card.about > peer.heardAbout then
+        { heard | address = card.address, relay = card.relay, says = card.name, heardAbout = card.about }
+
+    else
+        heard
+
+
+{-| The peer says how much it has heard about us. -}
+hearsOf : Model -> Int -> Peer -> Peer
+hearsOf model heard peer =
+    if heard >= model.about && peer.told < model.about then
+        { peer | told = model.about, knows = Keys.size model.history }
+
+    else
+        peer
+
+
+{-| Give parts new numbers. A message that has lost its first parts is of no use. -}
+numberFrom : Int -> List Part -> List Part
+numberFrom start parts =
+    List.indexedMap (\i part -> { part | number = start + i }) parts
 
 
 
@@ -250,117 +1063,109 @@ newPeer signKey sealKey address token =
 
 prologue : Bytes
 prologue =
-    Bytes.fromString "earthling 1"
+    Bytes.fromString "earthling 2"
 
 
-{-| Send what is waiting for each peer, and try again later for any that has not
-answered.
+{-| Every packet stays under 1200 bytes, so that it passes whole through any
+network, also inside another packet.
 -}
-send : Context -> Model -> ( Model, List Effect )
-send context model =
+roomForParts : Int
+roomForParts =
+    1020
+
+
+{-| How many parts may be on their way to one peer. -}
+window : Int
+window =
+    16
+
+
+{-| All the ways that might lead to a peer, with the present one first. -}
+candidates : Model -> Peer -> List Way
+candidates model peer =
     let
-        each index peer =
-            sendTo context.random index model peer
+        usable way =
+            case way of
+                Direct address ->
+                    address /= ""
 
-        sent =
-            List.indexedMap each model.peers
+                Through id ->
+                    id /= peer.id && find id model /= Nothing
 
-        waiting =
-            List.any (\( peer, _ ) -> not (List.isEmpty peer.outbox) || List.isEmpty peer.sessions) sent
-    in
-    ( { model | peers = List.map Tuple.first sent }
-    , List.concatMap Tuple.second sent
-        ++ (if waiting then
-                [ SetTimer "retry" (Time.addSeconds 2 context.time) ]
+        unique way ways =
+            if List.member way ways then
+                ways
 
             else
-                []
-           )
-    )
+                ways ++ [ way ]
+    in
+    [ peer.route, Direct peer.seenAt, Direct peer.address, Through peer.relay, Through model.relay ]
+        |> List.filter usable
+        |> List.foldl unique []
 
 
-sendTo : Bytes -> Int -> Model -> Peer -> ( Peer, List Effect )
-sendTo random index model peer =
-    case List.filter .proven peer.sessions of
-        session :: _ ->
-            if peer.outbox == [] then
-                ( peer, [] )
+{-| The way that works, or all of them if there has been no answer. -}
+waysTo : Model -> Peer -> List Way
+waysTo model peer =
+    let
+        all =
+            candidates model peer
+    in
+    if peer.tries == 0 && proven peer /= Nothing then
+        List.take 1 all
 
-            else if modBy 5 (peer.tries + 1) == 0 then
-                -- Nothing has come back for a while, so agree on keys again too.
-                let
-                    ( calling, effects ) =
-                        call random index model peer
+    else
+        all
 
-                    ( so, more ) =
-                        letters session calling
-                in
-                ( so, effects ++ more )
+
+{-| Send one packet for a peer along each of some ways. -}
+dispatch : List Way -> Bytes -> Bytes -> Step -> Step
+dispatch ways id packet step =
+    let
+        go way so =
+            case way of
+                Direct address ->
+                    emit (SendPacket address packet) so
+
+                Through relay ->
+                    withPeer relay (handOver 0 id packet "") so
+    in
+    List.foldl go step ways
+
+
+{-| Give a packet to another node to pass on, or pass it on ourselves. `direction` is
+0 on the way to the relay, with the id of the node it is for, and 1 on the way from
+it, with the id of the node that sent it and where that was seen.
+-}
+handOver : Int -> Bytes -> Bytes -> String -> Peer -> Step -> Step
+handOver direction id packet seenAt peer step =
+    case ( proven peer, peer.route ) of
+        ( Just session, Direct address ) ->
+            step
+                |> put (countUse session peer)
+                |> emit (SendPacket address (sealed 4 session (VList [ VInt direction, VBytes id, VBytes packet, VText seenAt ])))
+
+        _ ->
+            if direction == 0 then
+                -- The relay itself must be reached first.
+                put { peer | asking = not peer.disputed } step
 
             else
-                letters session peer
-
-        [] ->
-            call random index model peer
+                step
 
 
-{-| Start a handshake. Its payload shows who we are, and the token that lets us in. -}
-call : Bytes -> Int -> Model -> Peer -> ( Peer, List Effect )
-call random index model peer =
+sealed : Int -> Session -> Value -> Bytes
+sealed kind session plain =
     let
-        own part =
-            Hash.hmac random (Bytes.fromString part ++ Bytes.fromInt 4 index)
-
-        id =
-            Bytes.left 8 (own "id")
-
-        payload =
-            Value.toBytes (VList [ VBytes (Sign.public model.secret), VBytes (Sign.sign model.secret (claim (Seal.public (sealSecret model)))), VBytes peer.token ])
-    in
-    case Noise.begin prologue (own "key") (sealSecret model) peer.sealKey payload of
-        Just ( message, started ) ->
-            ( { peer | calls = List.take 3 ({ id = id, started = started } :: peer.calls) }
-            , [ SendPacket peer.address (Bytes.fromInt 1 1 ++ id ++ message) ]
-            )
-
-        Nothing ->
-            ( peer, [] )
-
-
-{-| As many waiting messages as fit in one packet, and how far we have received. An
-empty packet still tells the peer that much.
--}
-letters : Session -> Peer -> ( Peer, List Effect )
-letters session peer =
-    let
-        write letter =
-            VList [ VInt letter.number, VText letter.channel, letter.value ]
-
-        fit left room =
-            case left of
-                [] ->
-                    []
-
-                letter :: rest ->
-                    let
-                        after =
-                            room - Bytes.length (Value.toBytes (write letter))
-                    in
-                    if after < 0 then
-                        []
-
-                    else
-                        write letter :: fit rest after
-
-        plain =
-            Value.toBytes (VList [ VInt peer.received, VList (fit peer.outbox (largest + 1000)) ])
-
         head =
-            Bytes.fromInt 1 3 ++ session.id ++ Bytes.fromInt 8 session.used
+            Bytes.fromInt 1 kind ++ session.id ++ Bytes.fromInt 8 session.used
+    in
+    head ++ Seal.seal session.keys.send session.used head (Value.toBytes plain)
 
-        packet =
-            head ++ Seal.seal session.keys.send session.used head plain
 
+countUse : Session -> Peer -> Peer
+countUse session peer =
+    let
         count one =
             if one.id == session.id then
                 { one | used = one.used + 1 }
@@ -368,7 +1173,371 @@ letters session peer =
             else
                 one
     in
-    ( { peer | sessions = List.map count peer.sessions }, [ SendPacket peer.address packet ] )
+    { peer | sessions = List.map count peer.sessions }
+
+
+{-| The parts that may go out now. -}
+ready : Peer -> List Part
+ready peer =
+    let
+        upTo =
+            acked peer + window
+
+        skip parts =
+            case parts of
+                part :: rest ->
+                    if part.number <= peer.sentTo then
+                        skip rest
+
+                    else
+                        parts
+
+                [] ->
+                    []
+
+        pick parts =
+            case parts of
+                part :: rest ->
+                    if part.number <= upTo then
+                        part :: pick rest
+
+                    else
+                        []
+
+                [] ->
+                    []
+    in
+    pick (skip peer.outbox)
+
+
+{-| Send one packet with as many parts as fit, how far we have received, and news
+about ourselves if the peer has not heard it. Flags: 1 asks for an answer, 2 says
+that something is missing.
+-}
+letter : List Way -> Int -> Peer -> Step -> Step
+letter ways flags peer step =
+    case proven peer of
+        Nothing ->
+            step
+
+        Just session ->
+            let
+                news =
+                    if peer.told < step.model.about then
+                        writeCard step.model peer
+
+                    else
+                        VList []
+
+                fit left room =
+                    case left of
+                        [] ->
+                            []
+
+                        part :: rest ->
+                            let
+                                bytes =
+                                    Box.get part.bytes
+
+                                after =
+                                    room - Bytes.length bytes - 24
+                            in
+                            if after < 0 then
+                                []
+
+                            else
+                                ( part.number, VList [ VInt part.number, VInt part.kind, VBytes bytes ] ) :: fit rest after
+
+                parts =
+                    fit (ready peer) (roomForParts - Bytes.length (Value.toBytes news))
+
+                sentTo =
+                    List.foldl (\( number, _ ) _ -> number) peer.sentTo parts
+
+                plain =
+                    VList [ VInt peer.received, VInt (acked peer), VInt flags, VInt peer.heardAbout, news, VList (List.map Tuple.second parts) ]
+            in
+            step
+                |> put (countUse session { peer | sentTo = sentTo })
+                |> dispatch ways peer.id (sealed 3 session plain)
+
+
+{-| Send all that may go out now. -}
+flush : Int -> Bytes -> Step -> Step
+flush most id step =
+    case find id step.model of
+        Just peer ->
+            if most > 0 && not (List.isEmpty (ready peer)) && proven peer /= Nothing then
+                let
+                    next =
+                        letter (waysTo step.model peer) 0 peer step
+
+                    moved =
+                        Maybe.map .sentTo (find id next.model) /= Just peer.sentTo
+                in
+                if moved then
+                    flush (most - 1) id next
+
+                else
+                    -- News about ourselves took the room. The answer lets us go on.
+                    next
+
+            else
+                step
+
+        Nothing ->
+            step
+
+
+{-| Start a handshake. -}
+call : Peer -> Step -> Step
+call peer old =
+    let
+        ( random, middle ) =
+            draw old
+
+        ( ephemeral, step ) =
+            draw middle
+
+        id =
+            Bytes.left 8 random
+
+        payload =
+            Value.toBytes (VList [ writeCard step.model peer, VBytes peer.token ])
+    in
+    case Noise.begin prologue ephemeral (sealSecret step.model.secret) peer.sealKey payload of
+        Just ( hello, started ) ->
+            step
+                |> put { peer | calls = List.take 4 ({ id = id, started = started } :: peer.calls) }
+                |> dispatch (candidates step.model peer) peer.id (Bytes.fromInt 1 1 ++ id ++ hello)
+
+        Nothing ->
+            step
+
+
+{-| Agree on new keys once a day, so that nobody who takes them later can read what
+was sent long before.
+-}
+renew : Peer -> Step -> Step
+renew peer step =
+    case proven peer of
+        Just session ->
+            if step.now - session.since > 86400000 && List.isEmpty peer.calls then
+                call peer step
+
+            else
+                step
+
+        Nothing ->
+            step
+
+
+{-| Try to get an answer from a peer that owes us one. -}
+attempt : Peer -> Step -> Step
+attempt peer step =
+    let
+        isHopeless =
+            peer.tries >= 10 && List.isEmpty peer.outbox && Bytes.isEmpty peer.token
+
+        next =
+            { peer
+                | sentTo = acked peer
+                , tries = peer.tries + 1
+                , nextTry = step.now + pause peer.tries
+                , asking = peer.asking && not isHopeless
+            }
+
+        speak so =
+            withPeer peer.id (\now -> letter (candidates so.model now) 1 now) so
+    in
+    case proven peer of
+        Nothing ->
+            call next step
+
+        Just _ ->
+            -- With no answer for a while, the peer may have lost the keys.
+            if peer.tries >= 3 then
+                speak (call next step)
+
+            else
+                speak (put next step)
+
+
+{-| Start whatever an event has given us to say. -}
+urgeAll : Step -> Step
+urgeAll step =
+    let
+        urge id ( count, so ) =
+            case find id so.model of
+                Nothing ->
+                    ( count, so )
+
+                Just peer ->
+                    if not (isWaiting so.model peer) then
+                        if peer.nextTry == 0 then
+                            ( count, so )
+
+                        else
+                            ( count, put { peer | nextTry = 0, tries = 0 } so )
+
+                    else if peer.nextTry == 0 then
+                        if count >= mostAtOnce then
+                            ( count, put { peer | nextTry = so.now } so )
+
+                        else
+                            ( count + 1, begin peer so )
+
+                    else if peer.tries == 0 then
+                        ( count, flush window id so )
+
+                    else
+                        ( count, so )
+
+        -- The first try goes along the present way, and asks for an answer.
+        begin peer so =
+            if proven peer == Nothing then
+                attempt peer so
+
+            else
+                renew peer so
+                    |> withPeer peer.id letterFirst
+                    |> flush window peer.id
+
+        letterFirst peer so =
+            letter (waysTo so.model peer) 1 { peer | nextTry = so.now + pause 0 } so
+    in
+    Tuple.second (List.foldl urge ( 0, step ) (List.map .id step.model.peers))
+
+
+{-| How many peers one event may start with. The rest follow in events of their own,
+as each handshake takes a good part of an app's budget.
+-}
+mostAtOnce : Int
+mostAtOnce =
+    8
+
+
+
+-- TIME
+
+
+{-| One timer serves everything: whatever is due next. -}
+schedule : Step -> Step
+schedule step =
+    let
+        model =
+            step.model
+
+        -- A router forgets us after about 30 seconds of silence.
+        isHidden =
+            model.address == "" && List.any (\peer -> proven peer /= Nothing) model.peers
+
+        keepAt =
+            if not isHidden then
+                0
+
+            else if model.keepAt == 0 then
+                step.now + 25000
+
+            else
+                model.keepAt
+
+        tries =
+            List.filterMap
+                (\peer ->
+                    if isWaiting model peer && peer.nextTry > 0 then
+                        Just peer.nextTry
+
+                    else
+                        Nothing
+                )
+                model.peers
+
+        moments =
+            if keepAt == 0 then
+                tries
+
+            else
+                keepAt :: tries
+    in
+    case List.minimum moments of
+        Nothing ->
+            { step | model = { model | keepAt = keepAt } }
+
+        Just first ->
+            if model.timerAt == 0 || first < model.timerAt then
+                emit (SetTimer "next" first) { step | model = { model | keepAt = keepAt, timerAt = first } }
+
+            else
+                { step | model = { model | keepAt = keepAt } }
+
+
+due : Step -> Step
+due step =
+    let
+        isDue peer =
+            isWaiting step.model peer && peer.nextTry > 0 && peer.nextTry <= step.now
+
+        tried =
+            List.filter isDue step.model.peers
+                |> List.take mostAtOnce
+                |> List.foldl (\peer so -> withPeer peer.id attempt so) step
+
+        model =
+            tried.model
+    in
+    if model.keepAt > 0 && model.keepAt <= step.now then
+        List.foldl (\id so -> withPeer id keep so)
+            { tried | model = { model | keepAt = 0, keeps = model.keeps + 1 } }
+            (List.map .id model.peers)
+
+    else
+        tried
+
+
+{-| Keep the way through our router open. Now and then also make sure that the peer
+is still there. While a relay is in use, keep trying to do without it.
+-}
+keep : Peer -> Step -> Step
+keep peer step =
+    if peer.disputed || proven peer == Nothing || peer.tries > 0 then
+        step
+
+    else
+        case peer.route of
+            Direct address ->
+                if modBy 4 step.model.keeps == 0 then
+                    step |> put { peer | asking = True, nextTry = step.now + pause 0 } |> withPeer peer.id (letter [ Direct address ] 1)
+
+                else
+                    letter [ Direct address ] 0 peer step
+
+            Through _ ->
+                knock peer step
+
+
+{-| Ask for an answer straight from a peer that we reach through a relay. When both
+sides do so, routers on both sides take the other's packets for answers.
+-}
+knock : Peer -> Step -> Step
+knock peer step =
+    let
+        isDirect way =
+            case way of
+                Direct _ ->
+                    True
+
+                Through _ ->
+                    False
+    in
+    case List.filter isDirect (candidates step.model peer) of
+        [] ->
+            step
+
+        ways ->
+            -- Parts stay on the way that works.
+            letter ways 1 { peer | sentTo = peer.sentUpTo } step
+                |> changePeer peer.id (\now -> { now | sentTo = peer.sentTo })
 
 
 
@@ -378,56 +1547,38 @@ letters session peer =
 {-| A packet may come from anyone, so anything that does not check out is dropped
 without a word.
 -}
-arrive : Context -> String -> Bytes -> Model -> ( Model, List Effect )
-arrive context from bytes model =
+arrive : Way -> Bytes -> Step -> Step
+arrive way bytes step =
     let
         id =
             Bytes.slice 1 9 bytes
 
         rest =
             Bytes.dropLeft 9 bytes
-
-        drop =
-            ( model, [] )
     in
-    case Bytes.at 0 bytes of
-        1 ->
-            Maybe.withDefault drop (called context from id rest model)
+    if Bytes.length bytes < 25 then
+        step
 
-        2 ->
-            case List.filter (\peer -> List.any (\c -> c.id == id) peer.calls) model.peers of
-                peer :: _ ->
-                    Maybe.withDefault drop (answered context from id rest peer model)
+    else
+        case Bytes.at 0 bytes of
+            1 ->
+                called way id rest step
 
-                [] ->
-                    drop
+            2 ->
+                case List.filter (\peer -> List.any (\c -> c.id == id) peer.calls) step.model.peers of
+                    peer :: _ ->
+                        answered way id rest peer step
 
-        3 ->
-            case List.filter (\peer -> List.any (\s -> s.id == id) peer.sessions) model.peers of
-                peer :: _ ->
-                    Maybe.withDefault drop (letterCame context from id bytes peer model)
+                    [] ->
+                        step
 
-                [] ->
-                    drop
+            _ ->
+                case List.filter (\peer -> List.any (\s -> s.id == id) peer.sessions) step.model.peers of
+                    peer :: _ ->
+                        sealedCame way id bytes peer step
 
-        _ ->
-            drop
-
-
-replace : Peer -> Model -> Model
-replace peer model =
-    { model
-        | peers =
-            List.map
-                (\p ->
-                    if p.name == peer.name then
-                        peer
-
-                    else
-                        p
-                )
-                model.peers
-    }
+                    [] ->
+                        step
 
 
 {-| Keep the newest few of each kind apart, so that old copies of a first message,
@@ -436,98 +1587,217 @@ sent again by a stranger, cannot push out a session that works.
 withSession : Session -> Peer -> Peer
 withSession session peer =
     let
-        ( proven, others ) =
-            List.partition .proven (session :: peer.sessions)
+        others =
+            List.filter (\one -> one.id /= session.id) peer.sessions
+
+        ( good, unproven ) =
+            List.partition .proven (session :: others)
     in
-    { peer | sessions = List.take 2 proven ++ List.take 2 others }
+    { peer | sessions = List.take 2 good ++ List.take 2 unproven }
+
+
+{-| Note the way a packet came, if it is the newest from this peer. -}
+cameBy : Way -> Peer -> Peer
+cameBy way peer =
+    case ( way, peer.route ) of
+        ( Direct address, _ ) ->
+            { peer | route = way, seenAt = address }
+
+        ( Through _, Direct _ ) ->
+            if peer.tries == 0 && peer.route /= Direct "" then
+                peer
+
+            else
+                { peer | route = way }
+
+        _ ->
+            { peer | route = way }
 
 
 {-| Someone started a handshake. Let them in only if we know them, or if they hold
 a token from one of our invitations.
 -}
-called : Context -> String -> Bytes -> Bytes -> Model -> Maybe ( Model, List Effect )
-called context from id message model =
-    Noise.receive prologue (sealSecret model) message
-        |> Maybe.andThen
-            (\theirs ->
-                case Value.fromBytes theirs.payload of
-                    Just (VList [ VBytes signKey, VBytes proof, VBytes token ]) ->
-                        let
-                            name =
-                                Hash.sha256 signKey
+called : Way -> Bytes -> Bytes -> Step -> Step
+called way id bytes step =
+    let
+        model =
+            step.model
 
-                            known =
-                                List.filter (\p -> p.name == name && p.sealKey == theirs.static) model.peers
+        -- A peer that has not heard of our new keys calls the old ones.
+        open secrets =
+            case secrets of
+                [] ->
+                    Nothing
 
-                            invited =
-                                List.member token model.tokens && not (List.any (\p -> p.name == name) model.peers)
+                secret :: rest ->
+                    case Noise.receive prologue secret bytes of
+                        Just theirs ->
+                            Just theirs
 
-                            admit peer peers tokens =
-                                Noise.answer theirs context.random Bytes.empty
-                                    |> Maybe.map
-                                        (\( reply, keys ) ->
-                                            ( replace
-                                                (withSession { id = id, keys = keys, proven = False, used = 0, seen = -1 } peer)
-                                                { model | peers = peers, tokens = tokens }
-                                            , [ SendPacket from (Bytes.fromInt 1 2 ++ id ++ reply) ]
-                                            )
-                                        )
-                        in
-                        if not (Sign.verify signKey (claim theirs.static) proof) || name == nameOf model then
-                            Nothing
+                        Nothing ->
+                            open rest
+    in
+    case open (sealSecret model.secret :: model.oldSeals) of
+        Nothing ->
+            step
 
-                        else
-                            case known of
-                                peer :: _ ->
-                                    admit peer model.peers model.tokens
+        Just theirs ->
+            case Value.fromBytes theirs.payload of
+                Just (VList [ cardValue, VBytes token ]) ->
+                    if cardId cardValue == ownId model then
+                        step
 
-                                [] ->
-                                    if invited then
-                                        let
-                                            peer =
-                                                newPeer signKey theirs.static from Bytes.empty
-                                        in
-                                        admit peer (model.peers ++ [ peer ]) (List.filter (\t -> t /= token) model.tokens)
+                    else
+                        case find (cardId cardValue) model of
+                            Just peer ->
+                                let
+                                    welcome card met =
+                                        if card.sealKey /= theirs.static || List.any (\s -> s.id == id) met.sessions then
+                                            step
 
-                                    else
-                                        Nothing
+                                        else
+                                            admit way id cardValue theirs met step
+                                in
+                                case readCard (Just peer.history) cardValue of
+                                    Nothing ->
+                                        step
 
-                    _ ->
-                        Nothing
-            )
+                                    Just card ->
+                                        case meet card peer of
+                                            Known met ->
+                                                welcome card met
+
+                                            Changed met ->
+                                                welcome card met
+
+                                            Refused met ->
+                                                put met step
+
+                            Nothing ->
+                                case ( List.member token model.tokens, readCard Nothing cardValue ) of
+                                    ( True, Just card ) ->
+                                        if card.sealKey /= theirs.static then
+                                            step
+
+                                        else
+                                            let
+                                                ( peer, next ) =
+                                                    newPeer card.history card.sealKey card.address step
+
+                                                known =
+                                                    next.model
+
+                                                fresh =
+                                                    { peer | says = card.name, relay = card.relay, route = way }
+                                            in
+                                            { next | model = { known | peers = known.peers ++ [ fresh ], tokens = List.filter (\t -> t /= token) known.tokens } }
+                                                |> admit way id cardValue theirs fresh
+                                                |> announce
+
+                                    _ ->
+                                        step
+
+                _ ->
+                    step
+
+
+admit : Way -> Bytes -> Value -> { sym : Noise.Sym, ephemeral : Bytes, static : Bytes, payload : Bytes } -> Peer -> Step -> Step
+admit way id cardValue theirs peer old =
+    let
+        ( ephemeral, step ) =
+            draw old
+    in
+    case Noise.answer theirs ephemeral (Value.toBytes (writeCard step.model peer)) of
+        Just ( reply, keys ) ->
+            let
+                session =
+                    { id = id, keys = keys, proven = False, card = cardValue, used = 0, seen = -1, recent = [], since = step.now }
+            in
+            step
+                |> put (withSession session peer)
+                |> dispatch [ way ] peer.id (Bytes.fromInt 1 2 ++ id ++ reply)
+
+        Nothing ->
+            step
 
 
 {-| The answer to a handshake we started. Send something at once, which proves the
 session to the other side.
 -}
-answered : Context -> String -> Bytes -> Bytes -> Peer -> Model -> Maybe ( Model, List Effect )
-answered context from id message peer model =
-    List.head (List.filter (\c -> c.id == id) peer.calls)
-        |> Maybe.andThen (\c -> Noise.finish c.started (sealSecret model) message)
-        |> Maybe.map
-            (\( _, keys ) ->
-                let
-                    session =
-                        { id = id, keys = keys, proven = True, used = 0, seen = -1 }
+answered : Way -> Bytes -> Bytes -> Peer -> Step -> Step
+answered way id bytes peer step =
+    let
+        model =
+            step.model
 
-                    ( ready, effects ) =
-                        letters session (withSession session { peer | calls = [], token = Bytes.empty, address = from, tries = 0 })
-                in
-                ( replace ready model, effects ++ again context ready )
-            )
+        read =
+            List.head (List.filter (\c -> c.id == id) peer.calls)
+                |> Maybe.andThen (\c -> Noise.finish c.started (sealSecret model.secret) bytes)
+                |> Maybe.andThen
+                    (\( payload, keys ) ->
+                        Value.fromBytes payload
+                            |> Maybe.andThen (readCard (Just peer.history))
+                            |> Maybe.map (\card -> ( card, keys ))
+                    )
+    in
+    case read of
+        Nothing ->
+            step
+
+        Just ( card, keys ) ->
+            case meet card peer of
+                Refused met ->
+                    announce (put met step)
+
+                Changed met ->
+                    -- It answered with keys it has given up. Call again with the new ones.
+                    put met step
+
+                Known met ->
+                    let
+                        session =
+                            { id = id, keys = keys, proven = True, card = VList [], used = 0, seen = -1, recent = [], since = step.now }
+
+                        heard =
+                            cameBy way (believe model card met)
+
+                        peerNow =
+                            withSession session { heard | calls = [], token = Bytes.empty, asking = False, tries = 0, nextTry = 0, sentTo = acked heard }
+                    in
+                    step
+                        |> letter [ way ] 0 (answerBy step.now model peerNow)
+                        |> announceIf (heard.says /= peer.says)
 
 
-again : Context -> Peer -> List Effect
-again context peer =
-    if List.isEmpty peer.outbox then
-        []
+{-| Something came, so whatever is still waiting gets a fresh start. -}
+answerBy : Time -> Model -> Peer -> Peer
+answerBy now model peer =
+    let
+        next =
+            { peer | tries = 0, asking = False }
+    in
+    { next
+        | nextTry =
+            if isWaiting model next then
+                now + pause 0
+
+            else
+                0
+    }
+
+
+announceIf : Bool -> Step -> Step
+announceIf isChanged step =
+    if isChanged then
+        announce step
 
     else
-        [ SetTimer "retry" (Time.addSeconds 2 context.time) ]
+        step
 
 
-letterCame : Context -> String -> Bytes -> Bytes -> Peer -> Model -> Maybe ( Model, List Effect )
-letterCame context from id packet peer model =
+{-| Open a packet of an agreed session, unless it is a repeat. -}
+sealedCame : Way -> Bytes -> Bytes -> Peer -> Step -> Step
+sealedCame way id packet peer step =
     let
         head =
             Bytes.left 17 packet
@@ -535,82 +1805,287 @@ letterCame context from id packet peer model =
         number =
             Bytes.toInt (Bytes.slice 9 17 packet)
 
-        open session =
-            if number <= session.seen then
-                Nothing
+        isNew session =
+            number > session.seen || (number > session.seen - 40 && not (List.member number session.recent))
 
-            else
+        open session =
+            if isNew session then
                 Seal.open session.keys.receive number head (Bytes.dropLeft 17 packet)
                     |> Maybe.andThen Value.fromBytes
-    in
-    List.head (List.filter (\s -> s.id == id) peer.sessions)
-        |> Maybe.andThen (\session -> Maybe.map (Tuple.pair session) (open session))
-        |> Maybe.andThen
-            (\( session, value ) ->
-                case value of
-                    VList [ VInt acknowledged, VList came ] ->
-                        let
-                            others =
-                                List.filter (\s -> s.id /= id) peer.sessions
-
-                            left =
-                                List.filter (\letter -> letter.number > acknowledged) peer.outbox
-
-                            moved =
-                                List.length left < List.length peer.outbox
-
-                            heard =
-                                { peer
-                                    | sessions = { session | proven = True, seen = number } :: others
-                                    , address = from
-                                    , outbox = left
-                                    , tries =
-                                        if moved then
-                                            0
-
-                                        else
-                                            peer.tries
-                                }
-
-                            ( received, tells ) =
-                                deliver came heard.received []
-
-                            next =
-                                { heard | received = received }
-
-                            -- Answer anything that had messages, and go on if there is more to send.
-                            ( done, effects ) =
-                                if not (List.isEmpty came) || (moved && not (List.isEmpty left)) then
-                                    letters { session | proven = True, seen = number } next
-
-                                else
-                                    ( next, [] )
-                        in
-                        Just ( replace done model, tells ++ effects ++ again context done )
-
-                    _ ->
-                        Nothing
-            )
-
-
-{-| Hand on the messages that come next in order. The rest are repeats, or came too
-soon and will be sent again.
--}
-deliver : List Value -> Int -> List Effect -> ( Int, List Effect )
-deliver came received tells =
-    case came of
-        [] ->
-            ( received, List.reverse tells )
-
-        (VList [ VInt number, VText channel, value ]) :: rest ->
-            if number == received + 1 && List.length tells < 5 then
-                deliver rest number (Tell channel value :: tells)
+                    |> Maybe.map (Tuple.pair session)
 
             else
-                deliver rest received tells
+                Nothing
+    in
+    case Maybe.andThen open (List.head (List.filter (\s -> s.id == id) peer.sessions)) of
+        Nothing ->
+            step
+
+        Just ( session, plain ) ->
+            let
+                -- The first thing through a session shows that its card was no old copy.
+                proved =
+                    if session.proven then
+                        peer
+
+                    else
+                        case readCard (Just peer.history) session.card of
+                            Just card ->
+                                believe step.model card { peer | sentTo = acked peer }
+
+                            Nothing ->
+                                peer
+
+                noted =
+                    withSession { session | proven = True, card = VList [], seen = max number session.seen, recent = List.take 40 (number :: session.recent) } proved
+
+                current =
+                    if number > session.seen then
+                        cameBy way noted
+
+                    else
+                        noted
+            in
+            case ( Bytes.at 0 packet, plain ) of
+                ( 3, VList [ VInt theirReceived, VInt base, VInt flags, VInt heard, news, VList parts ] ) ->
+                    letterCame way { received = theirReceived, base = base, flags = flags, heard = heard, news = news, parts = parts } current step
+                        |> announceIf (current.says /= peer.says)
+
+                ( 4, VList [ VInt direction, VBytes other, VBytes inner, VText seenAt ] ) ->
+                    passOn direction other inner seenAt current (put current step)
+
+                _ ->
+                    step
+
+
+type alias Letter =
+    { received : Int, base : Int, flags : Int, heard : Int, news : Value, parts : List Value }
+
+
+letterCame : Way -> Letter -> Peer -> Step -> Step
+letterCame way came old step =
+    let
+        model =
+            step.model
+
+        isAhead =
+            came.received > old.sentUpTo
+
+        left =
+            if isAhead then
+                -- We have gone back in time and used these numbers before.
+                numberFrom (came.received + 1) old.outbox
+
+            else
+                List.filter (\part -> part.number > came.received) old.outbox
+
+        cleared =
+            { old
+                | outbox = left
+                , sentUpTo =
+                    if isAhead then
+                        came.received + List.length left
+
+                    else
+                        old.sentUpTo
+                , sentTo = max old.sentTo came.received
+            }
+
+        isMissing =
+            modBy 4 (came.flags // 2) == 1 && cleared.wentBack /= acked cleared
+
+        back =
+            if isMissing then
+                { cleared | sentTo = acked cleared, wentBack = acked cleared }
+
+            else
+                cleared
+
+        -- They have gone back in time, or given up on something.
+        based =
+            if came.base > back.received then
+                { back | received = came.base, partial = [] }
+
+            else
+                back
+
+        peer =
+            hearsOf model came.heard based
+    in
+    case came.news of
+        VList [] ->
+            takeParts way came (answerBy step.now model peer) step
+
+        _ ->
+            case readCard (Just peer.history) came.news of
+                Nothing ->
+                    put peer step
+
+                Just card ->
+                    case meet card peer of
+                        Known met ->
+                            takeParts way came (answerBy step.now model (believe model card met)) step
+                                |> announceIf (card.name /= peer.says)
+
+                        Changed met ->
+                            put { met | heardAbout = card.about } step
+
+                        Refused met ->
+                            announce (put met step)
+
+
+{-| Take in the parts of a letter, hand on the messages they complete, and answer
+if the peer waits for one.
+-}
+takeParts : Way -> Letter -> Peer -> Step -> Step
+takeParts way came peer step =
+    let
+        ( next, tells ) =
+            deliver step.model came.parts peer []
+
+        numbers =
+            List.filterMap partNumber came.parts
+
+        isMissing =
+            List.any (\number -> number > next.received) numbers
+
+        needsAnswer =
+            not (List.isEmpty numbers) || modBy 2 came.flags == 1 || came.news /= VList []
+
+        flags =
+            if isMissing then
+                2
+
+            else
+                0
+
+        told =
+            { step | effects = tells ++ step.effects }
+    in
+    if needsAnswer then
+        letter [ way ] flags next told
+
+    else
+        put next told
+
+
+partNumber : Value -> Maybe Int
+partNumber value =
+    case value of
+        VList [ VInt number, _, _ ] ->
+            Just number
+
+        _ ->
+            Nothing
+
+
+{-| Take the parts that come next in order. The rest are repeats, or came too soon
+and will be sent again. No more than three messages are handed on at once, so that
+the apps can still answer in the same event.
+-}
+deliver : Model -> List Value -> Peer -> List Effect -> ( Peer, List Effect )
+deliver model parts peer tells =
+    case parts of
+        [] ->
+            ( peer, tells )
+
+        (VList [ VInt number, VInt kind, VBytes bytes ]) :: rest ->
+            let
+                isFirst =
+                    modBy 2 kind == 1
+
+                isLast =
+                    kind >= 2
+
+                next =
+                    { peer | received = number }
+            in
+            if number /= peer.received + 1 then
+                deliver model rest peer tells
+
+            else if isLast && List.length tells >= 3 then
+                ( peer, tells )
+
+            else if isFirst && isLast then
+                deliver model rest { next | partial = [] } (message model peer bytes ++ tells)
+
+            else if isFirst then
+                deliver model rest { next | partial = [ Box.put bytes ] } tells
+
+            else if List.isEmpty peer.partial || List.length peer.partial >= mostParts then
+                -- The start of this message is lost for good.
+                deliver model rest { next | partial = [] } tells
+
+            else if isLast then
+                deliver model rest { next | partial = [] } (message model peer (Bytes.concat (List.reverse (bytes :: List.map Box.get peer.partial))) ++ tells)
+
+            else
+                deliver model rest { next | partial = Box.put bytes :: peer.partial } tells
 
         _ :: rest ->
-            deliver rest received tells
+            deliver model rest peer tells
+
+
+{-| A whole message, for the app it names. It cannot pass for one of ours. -}
+message : Model -> Peer -> Bytes -> List Effect
+message model peer bytes =
+    case Value.fromBytes bytes of
+        Just (VList [ VText channel, VInt kind, value ]) ->
+            if channel == "network" then
+                []
+
+            else if kind == 1 then
+                [ Tell channel (Peers.from { id = peer.id, name = titleOf model peer } value) ]
+
+            else if Peers.isForPeers value then
+                []
+
+            else
+                [ Tell channel value ]
+
+        _ ->
+            []
+
+
+
+-- RELAYING
+
+
+{-| Another node asks us to pass a packet on, or passes one on to us. What is inside
+is sealed for someone else in the first case, and checked like any other packet in
+the second.
+-}
+passOn : Int -> Bytes -> Bytes -> String -> Peer -> Step -> Step
+passOn direction other inner seenAt peer step =
+    if Bytes.length inner < 25 || Bytes.at 0 inner > 3 || other == peer.id then
+        step
+
+    else if direction == 0 then
+        if step.model.relaying then
+            withPeer other (handOver 1 peer.id inner peer.seenAt) step
+
+        else
+            step
+
+    else
+        let
+            before =
+                Maybe.map .seenAt (find other step.model)
+
+            -- The relay sees the other's address. Try it from both sides at once.
+            meetDirectly them so =
+                case them.route of
+                    Through _ ->
+                        if seenAt /= "" && before /= Just seenAt && proven them /= Nothing then
+                            knock { them | seenAt = seenAt } so
+
+                        else
+                            so
+
+                    Direct _ ->
+                        so
+        in
+        arrive (Through peer.id) inner step |> withPeer other meetDirectly
 
 
 
@@ -621,21 +2096,20 @@ view : Model -> Html Msg
 view model =
     Html.div []
         [ Html.h1 [] [ Html.text "Network" ]
-        , Html.p [ Html.class "quiet" ] [ Html.text "This node is ", Html.strong [] [ Html.text (spoken (nameOf model)) ] ]
+        , Html.p [ Html.class "quiet" ] [ Html.text "This node is ", Html.strong [] [ Html.text (spoken (ownId model)) ] ]
         , Html.p [ Html.class "banner" ] [ Html.text model.problem ]
-        , Html.h2 [] [ Html.text "Invite a node" ]
         , Html.section [ Html.class "sign" ]
-            [ Html.input [ Html.placeholder "Address others can reach this node at", Html.value model.address, Html.onInput AddressChanged ] []
-            , Html.button [ Html.class "main", Html.onClick InviteClicked ] [ Html.text "Make an invitation" ]
+            [ Html.input [ Html.placeholder "Your name", Html.value model.nameTyped, Html.onInput NameTyped ] []
+            , Html.input [ Html.placeholder "Address others can reach this node at", Html.value model.addressTyped, Html.onInput AddressTyped ] []
+            , Html.button [ Html.onClick SaveClicked ] [ Html.text "Save" ]
             ]
-        , if model.invitation == "" then
-            Html.none
-
-          else
-            Html.code [ Html.class "invite" ] [ Html.text model.invitation ]
+        , Html.h2 [] [ Html.text "Invite a node" ]
+        , Html.p [ Html.class "quiet" ] [ Html.text "The node that others can reach makes the invitation. It works once." ]
+        , Html.button [ Html.class "main", Html.onClick InviteClicked ] [ Html.text "Make an invitation" ]
+        , viewText model.invitation
         , Html.h2 [] [ Html.text "Accept an invitation" ]
         , Html.section [ Html.class "sign" ]
-            [ Html.input [ Html.placeholder "Paste an invitation", Html.value model.accepting, Html.onInput AcceptingChanged ] []
+            [ Html.input [ Html.placeholder "Paste an invitation", Html.value model.accepting, Html.onInput AcceptingTyped ] []
             , Html.button [ Html.class "main", Html.onClick AcceptClicked ] [ Html.text "Accept" ]
             ]
         , Html.h2 [] [ Html.text "Peers" ]
@@ -643,27 +2117,140 @@ view model =
             Html.p [ Html.class "quiet" ] [ Html.text "None yet." ]
 
           else
-            Html.ul [ Html.class "peers" ] (List.map viewPeer model.peers)
+            Html.ul [ Html.class "peers" ] (List.map (viewPeer model) model.peers)
+        , Html.p []
+            [ Html.button [ Html.onClick PassingClicked ]
+                [ Html.text
+                    (if model.relaying then
+                        "Stop passing packets on"
+
+                     else
+                        "Pass packets on between my peers"
+                    )
+                ]
+            ]
+        , Html.h2 [] [ Html.text "Keys" ]
+        , Html.p [ Html.class "quiet" ]
+            [ Html.text "Changed "
+            , Html.text (String.fromInt (List.length (List.filter isKeyChange (keyPairs model.history))))
+            , Html.text " times. "
+            , Html.text
+                (if Bytes.isEmpty (Keys.currentRecovery model.history) then
+                    "There is no recovery key, so losing this node means losing its name."
+
+                 else
+                    "There is a recovery key."
+                )
+            ]
+        , Html.p []
+            [ Html.button [ Html.onClick ChangeKeysClicked ] [ Html.text "Change the keys" ]
+            , Html.button [ Html.onClick RecoveryClicked ] [ Html.text "Make a recovery key" ]
+            ]
+        , if model.recovery == "" then
+            Html.none
+
+          else
+            Html.div []
+                [ Html.p [] [ Html.text "Keep this text away from this node. Whoever has it can take over this node's name. It knows the peers you have now." ]
+                , viewText model.recovery
+                , Html.button [ Html.class "main", Html.onClick RecoveryKept ] [ Html.text "I have kept it" ]
+                ]
+        , if List.isEmpty model.peers then
+            Html.section [ Html.class "sign" ]
+                [ Html.input [ Html.placeholder "Paste a recovery key to take over from a lost node", Html.value model.recovering, Html.onInput RecoveringTyped ] []
+                , Html.button [ Html.onClick RecoverClicked ] [ Html.text "Take over" ]
+                ]
+
+          else
+            Html.none
         ]
 
 
-viewPeer : Peer -> Html Msg
-viewPeer peer =
+{-| Each key with the one before it. -}
+keyPairs : Keys.History -> List ( Bytes, Bytes )
+keyPairs history =
     let
-        state =
-            if List.isEmpty peer.sessions then
-                "calling…"
+        go before changes =
+            case changes of
+                [] ->
+                    []
 
-            else if List.isEmpty peer.outbox then
-                "up to date"
+                one :: rest ->
+                    ( before, one.key ) :: go one.key rest
+    in
+    go history.first history.changes
+
+
+isKeyChange : ( Bytes, Bytes ) -> Bool
+isKeyChange ( before, after ) =
+    before /= after
+
+
+viewText : String -> Html Msg
+viewText text =
+    if text == "" then
+        Html.none
+
+    else
+        Html.code [ Html.class "invite" ] [ Html.text text ]
+
+
+viewPeer : Model -> Peer -> Html Msg
+viewPeer model peer =
+    let
+        way =
+            case peer.route of
+                Direct _ ->
+                    "directly"
+
+                Through id ->
+                    case find id model of
+                        Just relay ->
+                            "through " ++ titleOf model relay
+
+                        Nothing ->
+                            "through a relay"
+
+        count =
+            List.length (List.filter (\part -> part.kind >= 2) peer.outbox)
+
+        state =
+            if peer.disputed then
+                "someone else has this node's keys too, so nothing is sent or believed"
+
+            else if peer.tries > 1 then
+                "no answer yet, " ++ String.fromInt count ++ " waiting"
+
+            else if peer.sessions == [] then
+                if peer.asking then
+                    "calling…"
+
+                else
+                    "not heard from, " ++ String.fromInt count ++ " waiting"
+
+            else if count == 0 then
+                "up to date, " ++ way
 
             else
-                String.fromInt (List.length peer.outbox) ++ " waiting"
+                String.fromInt count ++ " waiting"
     in
     Html.li []
-        [ Html.strong [] [ Html.text (spoken peer.name) ]
+        [ Html.strong [] [ Html.text (titleOf model peer) ]
         , Html.span [ Html.class "said" ] [ Html.text state ]
-        , Html.small [] [ Html.text (String.fromInt peer.sentUpTo ++ " sent · " ++ String.fromInt peer.received ++ " received") ]
+        , Html.small [] [ Html.text (spoken peer.id ++ " · " ++ String.fromInt peer.sentUpTo ++ " sent · " ++ String.fromInt peer.received ++ " received") ]
+        , Html.section [ Html.class "sign" ]
+            [ Html.input [ Html.placeholder "What you call it", Html.value peer.called, Html.onInput (PeerRenamed peer.id) ] []
+            , if model.relay == peer.id then
+                Html.button [ Html.onClick (RelayClicked Bytes.empty) ] [ Html.text "Stop using as a relay" ]
+
+              else
+                Html.button [ Html.onClick (RelayClicked peer.id) ] [ Html.text "Use as my relay" ]
+            , if model.removing == peer.id then
+                Html.button [ Html.onClick (ReallyRemoveClicked peer.id) ] [ Html.text "Really remove it" ]
+
+              else
+                Html.button [ Html.onClick (RemoveClicked peer.id) ] [ Html.text "Remove" ]
+            ]
         ]
 
 
@@ -675,11 +2262,26 @@ codec : Codec Model
 codec =
     Codec.record Model
         |> Codec.field "secret" .secret Codec.bytes
+        |> Codec.field "history" .history Keys.codec
+        |> Codec.field "oldSeals" .oldSeals (Codec.list Codec.bytes)
+        |> Codec.field "about" .about Codec.int
+        |> Codec.field "name" .name Codec.string
         |> Codec.field "address" .address Codec.string
+        |> Codec.field "relay" .relay Codec.bytes
+        |> Codec.field "relaying" .relaying Codec.bool
+        |> Codec.field "nameTyped" .nameTyped Codec.string
+        |> Codec.field "addressTyped" .addressTyped Codec.string
         |> Codec.field "accepting" .accepting Codec.string
+        |> Codec.field "recovering" .recovering Codec.string
         |> Codec.field "invitation" .invitation Codec.string
+        |> Codec.field "recovery" .recovery Codec.string
         |> Codec.field "tokens" .tokens (Codec.list Codec.bytes)
         |> Codec.field "peers" .peers (Codec.list peerCodec)
+        |> Codec.field "watchers" .watchers (Codec.list Codec.string)
+        |> Codec.field "timerAt" .timerAt Codec.int
+        |> Codec.field "keepAt" .keepAt Codec.int
+        |> Codec.field "keeps" .keeps Codec.int
+        |> Codec.field "removing" .removing Codec.bytes
         |> Codec.field "problem" .problem Codec.string
         |> Codec.done
 
@@ -687,27 +2289,69 @@ codec =
 peerCodec : Codec Peer
 peerCodec =
     Codec.record Peer
-        |> Codec.field "name" .name Codec.bytes
-        |> Codec.field "signKey" .signKey Codec.bytes
+        |> Codec.field "id" .id Codec.bytes
+        |> Codec.field "called" .called Codec.string
+        |> Codec.field "says" .says Codec.string
+        |> Codec.field "history" .history Keys.codec
         |> Codec.field "sealKey" .sealKey Codec.bytes
-        |> Codec.field "address" .address Codec.string
+        |> Codec.field "disputed" .disputed Codec.bool
         |> Codec.field "token" .token Codec.bytes
+        |> Codec.field "address" .address Codec.string
+        |> Codec.field "seenAt" .seenAt Codec.string
+        |> Codec.field "relay" .relay Codec.bytes
+        |> Codec.field "route" .route wayCodec
+        |> Codec.field "mine" .mine Codec.bytes
+        |> Codec.field "theirs" .theirs Codec.bytes
+        |> Codec.field "told" .told Codec.int
+        |> Codec.field "knows" .knows Codec.int
+        |> Codec.field "heardAbout" .heardAbout Codec.int
         |> Codec.field "sentUpTo" .sentUpTo Codec.int
-        |> Codec.field "outbox" .outbox (Codec.list letterCodec)
+        |> Codec.field "sentTo" .sentTo Codec.int
+        |> Codec.field "wentBack" .wentBack Codec.int
+        |> Codec.field "outbox" .outbox (Codec.list partCodec)
         |> Codec.field "received" .received Codec.int
+        |> Codec.field "partial" .partial (Codec.list boxedBytes)
+        |> Codec.field "asking" .asking Codec.bool
         |> Codec.field "tries" .tries Codec.int
+        |> Codec.field "nextTry" .nextTry Codec.int
         |> Codec.field "calls" .calls (Codec.list callCodec)
         |> Codec.field "sessions" .sessions (Codec.list sessionCodec)
         |> Codec.done
 
 
-letterCodec : Codec Letter
-letterCodec =
-    Codec.record Letter
+wayCodec : Codec Way
+wayCodec =
+    Codec.map
+        (\( isDirect, bytes ) ->
+            if isDirect then
+                Direct (Maybe.withDefault "" (Bytes.toString bytes))
+
+            else
+                Through bytes
+        )
+        (\way ->
+            case way of
+                Direct address ->
+                    ( True, Bytes.fromString address )
+
+                Through id ->
+                    ( False, id )
+        )
+        (Codec.pair Codec.bool Codec.bytes)
+
+
+partCodec : Codec Part
+partCodec =
+    Codec.record Part
         |> Codec.field "number" .number Codec.int
-        |> Codec.field "channel" .channel Codec.string
-        |> Codec.field "value" .value Codec.value
+        |> Codec.field "kind" .kind Codec.int
+        |> Codec.field "bytes" .bytes boxedBytes
         |> Codec.done
+
+
+boxedBytes : Codec (Box Bytes)
+boxedBytes =
+    Codec.map Box.put Box.get Codec.bytes
 
 
 callCodec : Codec Call
@@ -742,8 +2386,11 @@ sessionCodec =
         |> Codec.field "id" .id Codec.bytes
         |> Codec.field "keys" .keys keysCodec
         |> Codec.field "proven" .proven Codec.bool
+        |> Codec.field "card" .card Codec.value
         |> Codec.field "used" .used Codec.int
         |> Codec.field "seen" .seen Codec.int
+        |> Codec.field "recent" .recent (Codec.list Codec.int)
+        |> Codec.field "since" .since Codec.int
         |> Codec.done
 
 

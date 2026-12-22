@@ -51,9 +51,34 @@ type control struct {
 
 func controlPath(dir string) string { return filepath.Join(dir, "control") }
 
+// shorten calls f with a path that a socket can use. The system allows about 100
+// bytes, so for a longer path it goes by way of a link with a short name.
+func shorten(path string, f func(string) error) error {
+	if len(path) <= 100 {
+		return f(path)
+	}
+	full, err := filepath.Abs(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	dir, err := os.MkdirTemp("", "e")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir) // removes the link, not what it leads to
+	if err := os.Symlink(full, filepath.Join(dir, "n")); err != nil {
+		return err
+	}
+	return f(filepath.Join(dir, "n", filepath.Base(path)))
+}
+
 func newControl(n *Node) (*control, error) {
 	os.Remove(controlPath(n.dir)) // left by a crash; the store's lock shows we are alone
-	listener, err := net.Listen("unix", controlPath(n.dir))
+	var listener net.Listener
+	err := shorten(controlPath(n.dir), func(path string) (err error) {
+		listener, err = net.Listen("unix", path)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -171,7 +196,11 @@ func (c *control) done(id int64, text string, err error) {
 
 // Send gives a command to the node running in a folder.
 func Send(dir string, cmd Command) (*Reply, error) {
-	conn, err := net.Dial("unix", controlPath(dir))
+	var conn net.Conn
+	err := shorten(controlPath(dir), func(path string) (err error) {
+		conn, err = net.Dial("unix", path)
+		return err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("no node is running in %s", dir)
 	}

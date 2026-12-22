@@ -4,9 +4,11 @@ package demo
 
 import (
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -173,7 +175,9 @@ func TestDemo(t *testing.T) {
 		if used := a.now().Cost - before; used < 5_000_000 || used > 6_000_000 || b.Failures != 2 {
 			t.Errorf("it cost %d and the failure count is %d", used, b.Failures)
 		}
-		a.replay()
+		if err := sameAfterReplay(a.dir, a.now()); err != nil {
+			t.Error(err)
+		}
 	})
 
 	texts := []string{"Hello, Earth", "Still here"}
@@ -212,7 +216,10 @@ func TestDemo(t *testing.T) {
 	a.start()
 	b = a.browse("guestbook")
 
-	check("12 replay", func(t *testing.T) { a.replay() })
+	// This takes about as long as all the steps so far did, so do it on a copy while
+	// the next checks go on.
+	replayed := make(chan error, 1)
+	go func(copy string, live *node.Status) { replayed <- sameAfterReplay(copy, live) }(a.copy(), a.now())
 
 	check("13 upgrade", func(t *testing.T) {
 		// Version 2 reads and writes every entry at once, which takes more than usual.
@@ -262,7 +269,9 @@ func TestDemo(t *testing.T) {
 	a.do(append([]string{"install", a.dir}, network...)...)
 	other := newServer(t, "b", "--peers", "127.0.0.1:0")
 	other.start()
+	early := other.connect()
 	other.do(append([]string{"install", other.dir, "Guestbook.earth"}, guestbookGrants...)...)
+	early.until("news of the app", func() bool { return slices.Contains(early.apps, "guestbook") })
 	other.do(append([]string{"install", other.dir}, network...)...)
 
 	an, bn := a.browse("network"), other.browse("network")
@@ -323,14 +332,19 @@ func TestDemo(t *testing.T) {
 	})
 
 	check("19 replay both", func(t *testing.T) {
-		a.replay()
-		other.replay()
-	})
-	a.stop()
-	other.stop()
-	for _, s := range []*server{a, other} {
-		if out := s.do("replay", s.dir); !strings.Contains(out, "matches the snapshot") {
-			t.Errorf("after stopping, replay gave %s", out)
+		done := make(chan error, 2)
+		for _, s := range []*server{a, other} {
+			live := s.now()
+			s.stop()
+			go func() { done <- sameAfterReplay(s.dir, live) }()
 		}
-	}
+		if err := errors.Join(<-done, <-done); err != nil {
+			t.Error(err)
+		}
+	})
+	check("12 replay after the kill", func(t *testing.T) {
+		if err := <-replayed; err != nil {
+			t.Error(err)
+		}
+	})
 }
