@@ -1,6 +1,6 @@
 module Notes exposing (app)
 
-{-| The example app from the spec. -}
+{-| The simplest whole app: notes that you write and delete. -}
 
 
 type alias Note =

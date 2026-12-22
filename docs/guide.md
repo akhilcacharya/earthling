@@ -260,7 +260,7 @@ To try the cheat: `earthling upgrade mynode sealed demo/cheat/Sealed.earth`, the
 
 ## Next to Urbit
 
-Same goal, different choices. Urbit had the central idea first and has run it for years, with working relays, hosting and a mobile app. Earthling is new and has few users.
+Same goal, different choices. Urbit had the central idea first and has run it for years, with working relays, hosting and a mobile app. Earthling is new and experimental.
 
 |  | Urbit | Earthling |
 | --- | --- | --- |
@@ -299,7 +299,7 @@ Urbit's price on names is a deliberate brake on spam. Earthling has no answer to
 
 ## How it was tested
 
-- **The spec's guestbook demo:** 19 checks on real processes, including 10,000 entries, killing the node while it is saving, upgrades, and a replay to the same hash.
+- **The guestbook demo:** 19 checks on real processes, including 10,000 entries, killing the node while it is saving, upgrades, and a replay to the same hash.
 - **Bad networks:** four nodes with real network stacks on one Linux machine, behind home-style routers, on lines that lose 1 packet in 10. They meet through a relay, switch to a direct path, and survive a cut line, a crash and a changed address.
 - **Hostile friends:** each app was attacked with forged, repeated, lost and oversized messages, and with double clicks. The serious faults this found are fixed and have tests; a few small ones remain.
 

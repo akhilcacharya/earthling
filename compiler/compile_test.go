@@ -8,7 +8,7 @@ import (
 )
 
 const lists = `
-{- The list functions {- of step 2 -}. -}
+{- The list functions, {- in a nested comment -} too. -}
 
 type Tree a
     = Leaf

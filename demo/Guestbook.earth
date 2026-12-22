@@ -7,9 +7,7 @@ type alias Entry =
     { id : Bytes, name : String, text : String, at : Time }
 
 
-{-| `recent` is not in the spec's listing. It holds the newest entries, so that a
-screen need not search all of them.
--}
+{-| `recent` holds the newest entries, so that a screen need not search all of them. -}
 type alias Model =
     { entries : BigDict Bytes Entry
     , recent : List Entry

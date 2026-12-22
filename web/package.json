@@ -2,7 +2,7 @@
   "name": "earthling-page",
   "private": true,
   "scripts": {
-    "build": "bun build ./index.html --outdir ../node/page --production --entry-naming '[name].[ext]' --chunk-naming '[name].[ext]' --asset-naming '[name].[ext]' && cp node_modules/@fontsource-variable/instrument-sans/LICENSE ../node/page/font-license.txt",
+    "build": "bun build ./index.html --outdir ../node/page --production --entry-naming '[name].[ext]' --chunk-naming '[name].[ext]' --asset-naming '[name].[ext]' && cp node_modules/@fontsource-variable/instrument-sans/LICENSE ../node/page/font-license.txt && cp node_modules/react/LICENSE ../node/page/react-license.txt",
     "check": "tsc --noEmit"
   },
   "dependencies": {

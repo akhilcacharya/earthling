@@ -1,12 +1,11 @@
 # Earthling core, version 2
 
-The core is the frozen part of Earthling. This page fills in the core section of
-the main spec exactly enough to write a second evaluator. Points marked **(new)**
-settle something the main spec leaves open.
+The core is the frozen part of Earthling: everything else compiles down to it. This
+page describes it exactly enough to write a second evaluator.
 
 Any change here that can give another result, or another cost, makes a new version. A
 node keeps the version it runs on in its file `version`, with the state in which that
-version took over. **(new)**
+version took over.
 
 | Version | Changed |
 | --- | --- |
@@ -40,12 +39,12 @@ Fixed tags: `False` 0, `True` 1. `LT` 0, `EQ` 1, `GT` 2. `Just` 0, `Nothing` 1.
 | 7 | match | subject, cases, optional fallback |
 | 8 | op | operation number, arguments |
 
-A Box is allowed in `lit` so code can refer to a stored function **(new)**.
+A Box is allowed in `lit` so code can refer to a stored function.
 
 A *member* is an argument count (at least 1) and a body. Captures are variable
 indexes read where the function is made. Inside a body the variables are, oldest
 first: the captures, every member of the group, then the arguments. A `fn` is a
-group of one, so it can call itself. **(new)** Functions therefore never contain
+group of one, so it can call itself. Functions therefore never contain
 themselves, and every value has a finite encoding.
 
 A tag case gives a tag and a field count, and fits only if both agree. It binds
@@ -57,7 +56,7 @@ With no fallback the match halts. So a match with no cases always halts.
 
 The function is worked out first, then the arguments left to right. With too few
 arguments the result is a function holding them. With too many, the result of the
-call is applied to the rest **(new)**. A call in tail position keeps no frame.
+call is applied to the rest. A call in tail position keeps no frame.
 
 ## Cost
 
@@ -67,13 +66,13 @@ call is applied to the rest **(new)**. A call in tail position keeps no frame.
 - Copying many values at once: 1 for each 8, rounded down. That is for the captures of
   a `fn` or `letrec`, the arguments a function already holds when a call still gives it
   too few, the fields a case takes from a value, and, on entering a function's body, its
-  captures, the members of its group and the arguments it already held. **(new)**
+  captures, the members of its group and the arguments it already held.
 - `signpublic`, `sign`, `verify` and `shared`: 1000 each, before anything else about
-  the operation but its first 1. **(new)**
+  the operation but its first 1.
 - Each operation: 1, then its arguments are checked, then 1 per 64 bytes handled,
   rounded up. All of it is charged before the work is done.
 
-Bytes handled **(new)**. The size of a Number is its shortest big-endian length.
+Bytes handled. The size of a Number is its shortest big-endian length.
 
 | Operation | Bytes handled |
 | --- | --- |
@@ -104,10 +103,10 @@ reason being a Number. Work inside also counts against every budget outside it.
 When a charge does not fit, the budget with the least left fails, the innermost if
 several are equal, however large the charge. Running out costs exactly the budget
 that failed. Other halts are caught by the nearest
-`attempt` and cost what was spent. A negative budget counts as 0. **(new)**
+`attempt` and cost what was spent. A negative budget counts as 0.
 
 A box missing from the store is not a halt. It is a fault in the machine, no
-`attempt` catches it, and the step must not be recorded as failed. **(new)**
+`attempt` catches it, and the step must not be recorded as failed.
 
 ## Operations
 
@@ -144,7 +143,7 @@ A box missing from the store is not a halt. It is a fault in the machine, no
 `cmp` orders Numbers by size, Bytes byte by byte, and Tagged values by tag, then
 field count, then fields in order. Lists and tuples so order as they do in Elm. It
 halts on a Function or a Box. One operation covers every kind because code that
-works on any comparable type cannot know which kind it has. **(new)**
+works on any comparable type cannot know which kind it has.
 
 Secrets, X25519 public values, keys and nonces of the wrong length halt with
 reason 3. The X25519 public value of a secret is `shared` with the base point, 9.
@@ -162,9 +161,8 @@ Counts, lengths, tags and indexes are unsigned LEB128, shortest form only, below
 | Function | `3`, member count, members, index, capture count, applied count, captures, applied |
 | Box | `4`, 32-byte hash |
 
-The Function row extends the main spec, which allows for only one body **(new)**.
 
-Expressions **(new)** are the form number then the parts in the order above. Each
+Expressions are the form number then the parts in the order above. Each
 list is a count then its items. A member is its argument count then its body. A
 case is `0`, tag, field count, body, or `1`, Number value, body. The fallback is
 `0`, or `1` then a body. Decoding checks that every variable is in scope, every
