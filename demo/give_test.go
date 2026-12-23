@@ -121,7 +121,7 @@ func TestGive(t *testing.T) {
 	card := ben.browse("new app")
 	button := func(label string) func() bool {
 		return func() bool {
-			return card.View.find(func(e *element) bool { _, listens := e.On["click"]; return listens && e.words() == label }) != nil
+			return card.View.find(func(e *element) bool { return slices.Contains(e.On, "click") && e.words() == label }) != nil
 		}
 	}
 	card.until("the build", button("Install"))
@@ -171,8 +171,12 @@ func TestGive(t *testing.T) {
 	card = ben.browse("new app")
 	card.until("the second build", button("Replace"))
 	shows(card, "fetch from example.comAllowed. This is new.")
-	// The second of the two buttons with these words, whose number is the next.
-	card.write(map[string]any{"app": "new app", "version": card.Version, "handler": card.handler("click", "Do not allow") + 1, "value": ""})
+	// The second of the two buttons with these words.
+	first := card.listener("click", "Do not allow")
+	second := card.View.find(func(e *element) bool {
+		return e != first && slices.Contains(e.On, "click") && e.words() == first.words()
+	})
+	card.write(second.event("new app", card.Version, "click", ""))
 	shows(card, "fetch from example.comNot allowed. This is new.")
 	card.click("Replace")
 	shows(card, "Replaced lines.")

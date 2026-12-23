@@ -57,6 +57,10 @@ type compiled struct {
 	cost  int64 // of the part that always runs
 	slots int   // variables it needs
 	depth int   // Go calls it nests
+
+	// Whether calls can be remembered, and whether that has been of use.
+	plain bool
+	habit habit
 }
 
 // fastRun runs start with room for n variables. It is false if it gave up.
@@ -67,6 +71,7 @@ func (ev *Evaluator) fastRun(budget int64, start func(r *fast) Value) (v Value, 
 	}
 	ev.stack = nil
 	defer func() {
+		ev.memo.ran(r.used + r.moved/memoBytesPerUnit)
 		if len(r.stack) == usualStack {
 			clear(r.stack)
 			ev.stack = r.stack
@@ -131,6 +136,8 @@ func (r *fast) enter(k *compiled, base, depth int) {
 // invoke calls v with the n arguments at base, and then whatever that leaves in next.
 func (r *fast) invoke(v Value, base, n int) Value {
 	depth := r.depth
+	// Calls that may be remembered. What each of them gives is what this gives.
+	var open *noted
 	for {
 		f, ok := v.(*Function)
 		if !ok {
@@ -157,6 +164,18 @@ func (r *fast) invoke(v Value, base, n int) Value {
 			rest = append(rest, r.stack[base+k.args-had:base+n]...)
 			n = k.args - had
 		}
+		if k.plain && rest == nil && (open == nil || open.outer == nil) && k.habit.wanted(r.ev.memo.runs) {
+			if key, ok := memoKeyOf(m, f.applied, r.stack[base:base+n]); ok {
+				if hit, ok := r.ev.memo.find(key); ok {
+					k.habit.saved += hit.cost
+					r.charge(hit.cost)
+					r.done(open, hit.value)
+					r.depth = depth
+					return hit.value
+				}
+				open = r.note(key, open)
+			}
+		}
 		if had > 0 {
 			r.room(base + k.args)
 			copy(r.stack[base+had:], r.stack[base:base+n])
@@ -175,6 +194,9 @@ func (r *fast) invoke(v Value, base, n int) Value {
 			continue
 		}
 		if out != nil {
+			if open != nil {
+				r.done(open, out)
+			}
 			r.depth = depth
 			return out
 		}
@@ -213,7 +235,8 @@ func compile(m *Member, captures, selves int) *compiled {
 	}
 	b.bind(0, m.Args)
 	run, cost := b.expr(m.Body, m.Args, true)
-	return &compiled{run, m.Args, cost, b.slots, b.deepest + 2}
+	return &compiled{run: run, args: m.Args, cost: cost, slots: b.slots, depth: b.deepest + 2,
+		plain: captures == 0 && m.Args <= memoArgs}
 }
 
 // bind adds n variables that are in the stack from slot top on.

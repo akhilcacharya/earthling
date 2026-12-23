@@ -30,7 +30,8 @@ type Halt struct{ Reason Reason }
 
 func (h *Halt) Error() string { return "halted: " + h.Reason.String() }
 
-// Evaluator runs core programs and remembers the boxes they make.
+// Evaluator runs core programs and remembers the boxes they make. Functions keep notes
+// for fast.go, so two evaluators may not run the same ones at once.
 type Evaluator struct {
 	// Load finds the saved form of a box made in an earlier run. It may be nil.
 	Load func(Hash) ([]byte, error)
@@ -40,8 +41,12 @@ type Evaluator struct {
 	CacheLimit int
 	// Plain leaves fast.go out. It is slower and makes no other difference.
 	Plain bool
+	// Eager remembers even calls that are too cheap for it to pay, as tests need. It
+	// makes no other difference.
+	Eager bool
 
 	stack     []Value                // for fast.go
+	memo      memo                   // for fast.go
 	cache     map[Hash]*list.Element // of *cached
 	recent    list.List              // the most recently used first
 	cacheSize int
@@ -95,6 +100,8 @@ type run struct {
 	ev     *Evaluator
 	used   int64
 	limit  int64 // the tightest budget in force, as a value of used
+	puts   int   // boxes made so far
+	moved  int64 // bytes read or copied so far
 	frames []frame
 	parts  []Value // parts worked out so far, for every frame in turn
 }
@@ -122,6 +129,7 @@ func (r *run) spend(n int64) error {
 
 // spendBytes charges one unit per 64 bytes, rounded up.
 func (r *run) spendBytes(n int64) error {
+	r.moved += n
 	units := n / 64
 	if n%64 != 0 {
 		units++
@@ -482,6 +490,7 @@ func (r *run) put(v Value) (Value, error) {
 		return nil, err
 	}
 	hash := HashOf(data)
+	r.puts++
 	// Being in the cache does not mean a box was saved: its step may have failed.
 	if r.ev.New == nil {
 		r.ev.New = map[Hash][]byte{}

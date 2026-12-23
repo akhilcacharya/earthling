@@ -126,11 +126,28 @@ func (b *bare) screen(app string) string {
 	return giveWords(b.ask(map[string]any{"open": app})["view"])
 }
 
+// first gives the path of the first button on a screen.
+func first(view any) []int {
+	e, isNode := view.(map[string]any)
+	if !isNode {
+		return nil
+	}
+	if slices.Contains(e["on"].([]any), any("click")) {
+		return []int{}
+	}
+	for i, c := range e["children"].([]any) {
+		if path := first(c); path != nil {
+			return append([]int{i}, path...)
+		}
+	}
+	return nil
+}
+
 // press clicks the first button of an app.
 func (b *bare) press(app string) map[string]any {
 	b.t.Helper()
-	version := b.ask(map[string]any{"open": app})["version"]
-	return b.ask(map[string]any{"app": app, "version": version, "handler": 0, "value": ""})
+	m := b.ask(map[string]any{"open": app})
+	return b.ask(map[string]any{"app": app, "version": m["version"], "path": first(m["view"]), "on": "click", "value": ""})
 }
 
 // small makes an app that keeps lines, from what it does with a message.
@@ -455,7 +472,7 @@ func TestClickOnAScreenFromBefore(t *testing.T) {
 	if b.answered != "Replaced the kernel." {
 		t.Fatal(b.answered)
 	}
-	after := b.ask(map[string]any{"app": "a", "version": before["version"], "handler": 0, "value": ""})
+	after := b.ask(map[string]any{"app": "a", "version": before["version"], "path": first(before["view"]), "on": "click", "value": ""})
 	if _, stale := after["stale"]; !stale || strings.Contains(giveWords(after["view"]), "clicked") {
 		t.Errorf("%v became %v", before, after)
 	}

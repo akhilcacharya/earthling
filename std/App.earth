@@ -138,7 +138,7 @@ type Running
     = Running
         { receive : Context -> Incoming -> ( Running, List Effect )
         , screen : () -> Screen
-        , click : Context -> Int -> String -> ( Running, List Effect )
+        , click : Context -> Html.Spot -> String -> ( Running, List Effect )
         , save : () -> Value
         }
 
@@ -177,8 +177,8 @@ run boxedApp start =
                         unchanged ()
         , screen = \_ -> Html.toValue (view ())
         , click =
-            \context number words ->
-                case Html.handler number (view ()) of
+            \context spot words ->
+                case Html.handler spot (view ()) of
                     Just make ->
                         update context (make words)
 

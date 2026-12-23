@@ -1,6 +1,6 @@
 // The link to the node: one socket, the app being watched, and clicks on their way.
 
-export type View = string | { tag: string; attrs: Record<string, string>; on: Record<string, number>; children: View[] };
+export type View = string | { tag: string; attrs: Record<string, string>; on: string[]; children: View[] };
 
 export type State = {
   connected: boolean;
@@ -11,8 +11,8 @@ export type State = {
   notices: { id: number; text: string }[];
 };
 
-// Where in the view something happened, so its handler can be looked up again in a
-// newer view. A click also remembers what its button said, and its row if it was in a
+// Where in the view something happened, so it can be looked up again in a newer
+// view. A click also remembers what its button said, and its row if it was in a
 // list, as buttons change and rows move.
 type Happening = { path: number[]; kind: string; value: string; target?: string; repeat?: boolean };
 type Row = { path: number[]; said: string };
@@ -28,8 +28,7 @@ export function find(view: View | null, path: number[]): View | undefined {
 
 export const samePath = (a: number[], b: number[]) => a.length === b.length && a.every((n, i) => n === b[i]);
 
-// What a row of a list says, without what changes by itself: the numbers of its
-// handlers and what is typed in it.
+// What a row of a list says, without what is typed in it.
 const said = (view: View): string =>
   typeof view === "string"
     ? JSON.stringify(view)
@@ -163,15 +162,14 @@ export class Link {
     while (connected && app && view !== null && this.queue.length > 0 && !this.sent.has(version)) {
       const next = this.queue.shift()!;
       const at = find(view, next.path);
-      const handler = at === undefined || typeof at === "string" ? undefined : at.on[next.kind];
-      if (handler === undefined) continue; // it is gone from the screen
+      if (at === undefined || typeof at === "string" || !at.on.includes(next.kind)) continue; // it is gone from the screen
       if (next.target !== undefined && targetOf(view, next.path) !== next.target) {
         // The click was meant for what was there before.
         if (!next.repeat) this.notice("That changed just before your click, so nothing was done. Look again.");
         continue;
       }
       this.sent.set(version, next);
-      this.send({ app, version, handler, value: next.value });
+      this.send({ app, version, path: next.path, on: next.kind, value: next.value });
     }
     if (this.next !== null && !this.unfinished()) this.go(this.next);
   }

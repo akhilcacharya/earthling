@@ -1,4 +1,4 @@
-module Html exposing (Attribute, Html, a, attribute, button, class, code, div, em, footer, form, h1, h2, h3, handler, header, href, input, label, li, map, none, node, onClick, onInput, p, placeholder, section, small, span, strong, table, td, text, textarea, th, title, toText, tr, type_, ul, value, toValue)
+module Html exposing (Attribute, Html, Spot, a, attribute, button, class, code, div, em, footer, form, h1, h2, h3, handler, header, href, input, label, li, map, none, node, onClick, onInput, p, placeholder, section, small, span, strong, table, td, text, textarea, th, title, toText, tr, type_, ul, value, toValue)
 
 {-| Screens, as plain data. -}
 
@@ -221,60 +221,40 @@ map f html =
             Node tag (List.map change attributes) (List.map (map f) children)
 
 
-{-| A screen for the browser, with its handlers numbered in the order they come. -}
+{-| A screen for the browser. It says which parts listen, and for what. -}
 toValue : Html msg -> Value
 toValue html =
-    Tuple.first (number html 0)
-
-
-number : Html msg -> Int -> ( Value, Int )
-number html next =
     case html of
         Text words ->
-            ( VText words, next )
+            VText words
 
         Node tag attributes children ->
             let
-                sort left n plain handlers =
-                    case left of
-                        [] ->
-                            ( List.reverse plain, List.reverse handlers, n )
+                attrs one =
+                    case one of
+                        Attribute name words ->
+                            Just ( name, VText words )
 
-                        (Attribute name words) :: rest ->
-                            sort rest n (( name, VText words ) :: plain) handlers
+                        _ ->
+                            Nothing
 
-                        (OnClick _) :: rest ->
-                            sort rest (n + 1) plain (( "click", VInt n ) :: handlers)
+                on one =
+                    case one of
+                        Attribute _ _ ->
+                            Nothing
 
-                        (OnInput _) :: rest ->
-                            sort rest (n + 1) plain (( "input", VInt n ) :: handlers)
+                        OnClick _ ->
+                            Just (VText "click")
 
-                each left n done =
-                    case left of
-                        [] ->
-                            ( List.reverse done, n )
-
-                        child :: rest ->
-                            let
-                                ( shown, after ) =
-                                    number child n
-                            in
-                            each rest after (shown :: done)
-
-                ( attrs, on, afterOwn ) =
-                    sort attributes next [] []
-
-                ( inside, end ) =
-                    each children afterOwn []
+                        OnInput _ ->
+                            Just (VText "input")
             in
-            ( VRecord
+            VRecord
                 [ ( "tag", VText tag )
-                , ( "attrs", VRecord attrs )
-                , ( "on", VRecord on )
-                , ( "children", VList inside )
+                , ( "attrs", VRecord (List.filterMap attrs attributes) )
+                , ( "on", VList (List.filterMap on attributes) )
+                , ( "children", VList (List.map toValue children) )
                 ]
-            , end
-            )
 
 
 {-| The same screen as text for a browser with no link to the node, such as a guest's.
@@ -349,64 +329,46 @@ escape words =
         |> String.replace "'" "&#39;"
 
 
-{-| The message for the handler with a number, given what was typed. -}
-handler : Int -> Html msg -> Maybe (String -> msg)
-handler wanted html =
-    case seek wanted html of
-        Ok make ->
-            Just make
-
-        Err _ ->
-            Nothing
+{-| What happened and where: which child of the screen, which child of that and so on.
+-}
+type alias Spot =
+    { path : List Int, on : String }
 
 
-{-| Err has how many handlers are still to be passed. -}
-seek : Int -> Html msg -> Result Int (String -> msg)
-seek left html =
-    case html of
-        Text _ ->
-            Err left
-
-        Node _ attributes children ->
+{-| The message for what happened at a spot, given what was typed. -}
+handler : Spot -> Html msg -> Maybe (String -> msg)
+handler spot html =
+    case ( spot.path, html ) of
+        ( [], Node _ attributes _ ) ->
             let
-                own list n =
-                    case list of
-                        [] ->
-                            Err n
+                listens one =
+                    case one of
+                        Attribute _ _ ->
+                            Nothing
 
-                        (Attribute _ _) :: rest ->
-                            own rest n
-
-                        (OnClick msg) :: rest ->
-                            if n == 0 then
-                                Ok (always msg)
+                        OnClick msg ->
+                            if spot.on == "click" then
+                                Just (always msg)
 
                             else
-                                own rest (n - 1)
+                                Nothing
 
-                        (OnInput make) :: rest ->
-                            if n == 0 then
-                                Ok make
+                        OnInput make ->
+                            if spot.on == "input" then
+                                Just make
 
                             else
-                                own rest (n - 1)
-
-                each list n =
-                    case list of
-                        [] ->
-                            Err n
-
-                        child :: rest ->
-                            case seek n child of
-                                Ok make ->
-                                    Ok make
-
-                                Err fewer ->
-                                    each rest fewer
+                                Nothing
             in
-            case own attributes left of
-                Ok make ->
-                    Ok make
+            List.head (List.filterMap listens attributes)
 
-                Err fewer ->
-                    each children fewer
+        ( n :: rest, Node _ _ children ) ->
+            if n < 0 then
+                Nothing
+
+            else
+                List.head (List.drop n children)
+                    |> Maybe.andThen (handler { spot | path = rest })
+
+        _ ->
+            Nothing

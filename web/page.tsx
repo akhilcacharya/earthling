@@ -55,7 +55,7 @@ function draw(view: View, path: number[]): ReactNode {
   if (!tags.has(view.tag)) return null;
   const { tag, attrs, on } = view;
   const key = path.join(".");
-  if (tag === "input" || tag === "textarea") return <Field key={key} tag={tag} attrs={attrs} path={path} listens={"input" in on} />;
+  if (tag === "input" || tag === "textarea") return <Field key={key} tag={tag} attrs={attrs} path={path} listens={on.includes("input")} />;
   const Tag = tag as "div";
   return (
     <Tag
@@ -63,7 +63,7 @@ function draw(view: View, path: number[]): ReactNode {
       {...attributes(attrs)}
       // Or the browser would load the page again.
       onSubmit={tag === "form" ? (e) => e.preventDefault() : undefined}
-      onClick={"click" in on ? (e) => link.click(path, e.detail > 1) : undefined}
+      onClick={on.includes("click") ? (e) => link.click(path, e.detail > 1) : undefined}
     >
       {view.children.map((c, i) => draw(c, [...path, i]))}
     </Tag>

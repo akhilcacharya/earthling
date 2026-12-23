@@ -100,7 +100,7 @@ type Stage
 {-| Something for an app to do. -}
 type Work
     = Give Name Incoming
-    | Click Name Int String
+    | Click Name Html.Spot String
 
 
 {-| A step part way through: the state so far, effects with the newest first, apps
@@ -416,8 +416,8 @@ runApp event job progress =
                 ( Give _ incoming, Running running ) ->
                     running.receive context incoming
 
-                ( Click _ number words, Running running ) ->
-                    running.click context number words
+                ( Click _ spot words, Running running ) ->
+                    running.click context spot words
     in
     case Dict.get name state.apps of
         Nothing ->
@@ -748,7 +748,7 @@ listed progress =
 
 
 {-| Messages from the browser: `{ "open": app }` to watch an app, and a click or
-input as `{ "app", "version", "handler", "value" }`.
+input as `{ "app", "version", "path", "on", "value" }`.
 -}
 socketMessage : Event -> Int -> Value -> Progress -> Progress
 socketMessage event id value progress =
@@ -758,6 +758,23 @@ socketMessage event id value progress =
 
         get name =
             Value.field name value
+
+        spot =
+            case ( get "path", get "on" ) of
+                ( Just (VList path), Just (VText on) ) ->
+                    Just { path = List.map index path, on = on }
+
+                _ ->
+                    Nothing
+
+        -- No child has a number below 0.
+        index n =
+            case n of
+                VInt i ->
+                    i
+
+                _ ->
+                    -1
     in
     case ( get "open", get "app" ) of
         ( Just (VText name), _ ) ->
@@ -778,10 +795,10 @@ socketMessage event id value progress =
                         emit (Driver.SocketSend id (appList state)) progress
 
         ( _, Just (VText "new app") ) ->
-            case ( get "version", get "handler" ) of
-                ( Just (VInt version), Just (VInt handler) ) ->
+            case ( get "version", spot ) of
+                ( Just (VInt version), Just place ) ->
                     if version == state.card then
-                        clickCard event handler progress
+                        clickCard event place progress
 
                     else if List.isEmpty state.proposals then
                         -- The browser may not know yet that the card is gone.
@@ -794,10 +811,10 @@ socketMessage event id value progress =
                     progress
 
         ( _, Just (VText name) ) ->
-            case ( Dict.get name state.apps, get "version", ( get "handler", get "value" ) ) of
-                ( Just app, Just (VInt version), ( Just (VInt handler), Just (VText words) ) ) ->
+            case ( Dict.get name state.apps, get "version", ( spot, get "value" ) ) of
+                ( Just app, Just (VInt version), ( Just place, Just (VText words) ) ) ->
                     if version == app.version then
-                        work event [ Click name handler words ] progress
+                        work event [ Click name place words ] progress
 
                     else
                         sendScreen [ id ] name app [ ( "stale", VInt version ) ] progress
@@ -1521,9 +1538,9 @@ sendCard watchers extra progress =
     List.foldl (\id so -> emit (Driver.SocketSend id message) so) progress watchers
 
 
-clickCard : Event -> Int -> Progress -> Progress
-clickCard event handler progress =
-    case ( progress.state.proposals, Html.handler handler (viewCard progress.state) ) of
+clickCard : Event -> Html.Spot -> Progress -> Progress
+clickCard event spot progress =
+    case ( progress.state.proposals, Html.handler spot (viewCard progress.state) ) of
         ( pending :: _, Just make ) ->
             actOnCard event (make "") pending progress
 

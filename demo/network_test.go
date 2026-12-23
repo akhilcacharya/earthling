@@ -207,13 +207,12 @@ func TestRealNetwork(t *testing.T) {
 	press := func(s *server, peer, label string) {
 		t.Helper()
 		for b := views[s]; ; {
-			version, handler := b.Version, int64(-1)
-			if e := row(s, peer).find(func(e *element) bool { _, ok := e.On["click"]; return ok && e.words() == label }); e != nil {
-				handler, version = e.On["click"], b.Version
-			} else {
+			e := row(s, peer).find(func(e *element) bool { return slices.Contains(e.On, "click") && e.words() == label })
+			if e == nil {
 				t.Fatalf("no %q beside %s", label, peer)
 			}
-			b.write(map[string]any{"app": "network", "version": version, "handler": handler, "value": ""})
+			version := b.Version
+			b.write(e.event("network", version, "click", ""))
 			if !b.settle(version) {
 				return
 			}

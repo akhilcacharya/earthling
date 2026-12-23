@@ -6,6 +6,7 @@ import (
 	"math/big"
 	"math/rand/v2"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -633,7 +634,7 @@ func TestShoppingVersions(t *testing.T) {
 	cat.clickIn(cat.row("Ben"), "Share")
 	f.settle()
 	shoppingSays(t, ben, "but has version 3 of this app and you have 2")
-	if ben.screen().find(func(e *element) bool { return e.click >= 0 && e.words() == "Join" }) != nil {
+	if ben.screen().find(func(e *element) bool { return e.click != nil && e.words() == "Join" }) != nil {
 		t.Error("Ben can join it")
 	}
 	// Now Ben has a later one than the offer was made with, though Cat does too.
@@ -954,7 +955,7 @@ func TestShoppingAnything(t *testing.T) {
 					continue
 				}
 				m.press(b.click, "")
-				if r.IntN(5) == 0 && slices.ContainsFunc(shoppingButtons(m.screen()), func(e *element) bool { return e.click == b.click }) {
+				if r.IntN(5) == 0 && slices.ContainsFunc(shoppingButtons(m.screen()), func(e *element) bool { return reflect.DeepEqual(e.click, b.click) }) {
 					m.press(b.click, "")
 				}
 			case 3, 4:
@@ -1017,7 +1018,7 @@ func TestShoppingAnything(t *testing.T) {
 }
 
 func shoppingButtons(e *element) (out []*element) {
-	if e.click >= 0 {
+	if e.click != nil {
 		out = append(out, e)
 	}
 	for _, c := range e.children {

@@ -313,13 +313,13 @@ func giveWords(view any) string {
 	return strings.Join(strings.Fields(strings.Join(out, " ")), " ")
 }
 
-// handler finds the number of a button or field. Label may start with the row it is in,
+// find gives the path of a button or field, or nil. Label may start with the row it is in,
 // as in "set timers: Allow".
-func (d *desk) handler(kind, label string) int64 {
+func (d *desk) find(kind, label string) []int {
 	row, button, inRow := strings.Cut(label, ": ")
-	found := int64(-1)
-	var look func(view any, here bool)
-	look = func(view any, here bool) {
+	var found []int
+	var look func(view any, path []int, here bool)
+	look = func(view any, path []int, here bool) {
 		e, isNode := view.(map[string]any)
 		if !isNode {
 			return
@@ -328,26 +328,26 @@ func (d *desk) handler(kind, label string) int64 {
 		if inRow && e["tag"] == "li" {
 			here = giveWords(children[0]) == row
 		}
-		if n, listens := e["on"].(map[string]any)[kind]; listens && found < 0 && here {
+		if slices.Contains(e["on"].([]any), any(kind)) && found == nil && here {
 			if want := map[bool]string{true: button, false: label}[inRow]; giveWords(e) == want || e["attrs"].(map[string]any)["placeholder"] == want {
-				found, _ = n.(json.Number).Int64()
+				found = path
 			}
 		}
-		for _, c := range children {
-			look(c, here)
+		for i, c := range children {
+			look(c, append(slices.Clip(path), i), here)
 		}
 	}
-	look(d.view, !inRow)
+	look(d.view, []int{}, !inRow)
 	return found
 }
 
 func (d *desk) act(kind, label, value string) {
 	d.t.Helper()
-	n := d.handler(kind, label)
-	if n < 0 {
+	path := d.find(kind, label)
+	if path == nil {
 		d.t.Fatalf("%s has no %q: %s", d.app, label, giveWords(d.view))
 	}
-	d.socket(map[string]any{"app": d.app, "version": d.version, "handler": n, "value": value})
+	d.socket(map[string]any{"app": d.app, "version": d.version, "path": path, "on": kind, "value": value})
 }
 
 func (d *desk) click(label string) { d.t.Helper(); d.act("click", label, "") }
@@ -384,7 +384,7 @@ func (d *desk) shows(words ...string) {
 func (d *desk) lacks(labels ...string) {
 	d.t.Helper()
 	for _, l := range labels {
-		if d.handler("click", l) >= 0 {
+		if d.find("click", l) != nil {
 			d.t.Errorf("%s has a button %q: %s", d.app, l, giveWords(d.view))
 		}
 	}
@@ -445,7 +445,7 @@ func TestGivenAppIsInstalled(t *testing.T) {
 	d.shows("fetch from example.com Not allowed Allow")
 
 	// A click for an older card does nothing.
-	d.socket(map[string]any{"app": "new app", "version": d.version - 1, "handler": d.handler("click", "Install"), "value": ""})
+	d.socket(map[string]any{"app": "new app", "version": d.version - 1, "path": d.find("click", "Install"), "on": "click", "value": ""})
 	if !d.stale || slices.Contains(d.apps, "tab") {
 		t.Errorf("a late click was taken, and the menu is %q", d.apps)
 	}
@@ -604,9 +604,9 @@ func TestGivenAppsWait(t *testing.T) {
 	d.open("new app").shows("New app: one", "1 more after this one.")
 
 	// A double click decides about one, as the second finds no button.
-	handler, version := d.handler("click", "Install"), d.version
+	path, version := d.find("click", "Install"), d.version
 	for range 2 {
-		d.socket(map[string]any{"app": "new app", "version": version, "handler": handler, "value": ""})
+		d.socket(map[string]any{"app": "new app", "version": version, "path": path, "on": "click", "value": ""})
 	}
 	if !d.stale || !slices.Contains(d.apps, "one") || slices.Contains(d.apps, "two") {
 		t.Errorf("the menu is %q", d.apps)
@@ -624,7 +624,7 @@ func TestGivenAppsWait(t *testing.T) {
 	// Another app of that name, installed meanwhile, makes a new card.
 	version = d.open("new app").version
 	d.install("two", giveTab1, true)
-	if d.open("new app"); d.version == version || d.handler("click", "Replace") < 0 {
+	if d.open("new app"); d.version == version || d.find("click", "Replace") == nil {
 		t.Errorf("the card is still %s", giveWords(d.view))
 	}
 
@@ -790,6 +790,7 @@ func giveOpen(t *testing.T, dir, program string, limit time.Duration) *Node {
 func giveCard(t *testing.T, n *Node) string {
 	t.Helper()
 	d := &desk{t: t, builds: map[int64]string{}}
+	var state []byte // a copy, as two machines may not run the same functions at once
 	n.ask(func() {
 		pending := maps.Clone(n.m.pending)
 		d.m = newMachine(1<<20, func(h core.Hash) ([]byte, error) {
@@ -798,8 +799,12 @@ func giveCard(t *testing.T, n *Node) string {
 			}
 			return n.store.get(h)
 		})
-		d.m.value, d.number = n.m.value, n.m.number
+		state, d.number = core.Encode(n.m.value), n.m.number
 	})
+	var err error
+	if d.m.value, err = core.Decode(state); err != nil {
+		t.Fatal(err)
+	}
 	d.step(body(bodySocketOpened, core.Int(1)), nil)
 	return giveWords(d.open("new app").view)
 }

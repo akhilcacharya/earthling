@@ -6,6 +6,7 @@ import (
 	"maps"
 	"math/big"
 	"math/rand/v2"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -16,8 +17,18 @@ import (
 // same runs e on both evaluators and checks that nobody could tell them apart.
 func same(t testing.TB, e core.Expr, budget int64) (cost int64, err error) {
 	t.Helper()
-	plain, fast := &core.Evaluator{Plain: true}, &core.Evaluator{}
+	sameOn(t, &core.Evaluator{}, e, budget)
+	// This one remembers calls from one run to the next.
+	eager := &core.Evaluator{Eager: true}
+	sameOn(t, eager, e, budget)
+	return sameOn(t, eager, e, budget)
+}
+
+func sameOn(t testing.TB, fast *core.Evaluator, e core.Expr, budget int64) (cost int64, err error) {
+	t.Helper()
+	plain := &core.Evaluator{Plain: true}
 	want, wantCost, wantErr := plain.Eval(e, budget)
+	clear(fast.New)
 	got, gotCost, gotErr := fast.Eval(e, budget)
 	if fmt.Sprint(gotErr) != fmt.Sprint(wantErr) || gotCost != wantCost {
 		t.Fatalf("budget %d: cost %d, %v; want %d, %v\n%s", budget, gotCost, gotErr, wantCost, wantErr, describe(e))
@@ -42,11 +53,16 @@ func same(t testing.TB, e core.Expr, budget int64) (cost int64, err error) {
 func sameAtEveryBudget(t testing.TB, e core.Expr) {
 	t.Helper()
 	cost, _ := same(t, e, 100_000)
+	eager := &core.Evaluator{Eager: true}
+	try := func(b int64) {
+		sameOn(t, &core.Evaluator{}, e, b)
+		sameOn(t, eager, e, b)
+	}
 	for b := int64(0); b <= min(cost+1, 60); b++ {
-		same(t, e, b)
+		try(b)
 	}
 	for _, b := range []int64{cost - 1, cost, cost + 1, cost / 2, cost * 3 / 4} {
-		same(t, e, b)
+		try(b)
 	}
 }
 
@@ -69,6 +85,84 @@ func TestBothEvaluators(t *testing.T) {
 	) {
 		sameAtEveryBudget(t, parse(t, src))
 	}
+}
+
+// The calls that are easiest to mix up when they are remembered.
+func TestRememberedCalls(t *testing.T) {
+	t.Parallel()
+	twice := func(f, args string) string {
+		return "(let f " + f + " (tag 0 (f " + args + ") (f " + args + ") (f " + args + ")))"
+	}
+	for _, src := range []string{
+		// What was put in a box has to be put there again.
+		twice(`(fn (n) (put (add n 1)))`, "5"),
+		twice(`(fn (n) ((fn (m) (length (tobytes (get (put m))))) n))`, "5"),
+		// Arguments that look alike.
+		`(let f (fn (a b c) (tag 7 a b c)) (tag 0 (f 1 2 3) (f 2 1 3) (f 1 3 2) (f (tag 1) 2 3) (f 1 (tag 2) 3) (f "" 2 3) (f 0 2 3) (f (tag 0) 2 3)))`,
+		`(let f (fn (a) (tag 7 a)) (tag 0 (f 36893488147419103232) (f 0) (f 73786976294838206464) (f "a") (f "b") (f "") (f (tag 0))))`,
+		// The rest of the arguments are not part of the call.
+		`(let f (fn (a) (fn (b) (tag 0 a b))) (tag 0 (f 1 2) (f 1 3) (f 1 4)))`,
+		`(let f (fn (a) (fn (b) (tag 0 a b))) (tag 0 ((f 1) 2) (f 1 3) ((f 1) 4)))`,
+		`(let f (fn (a b) (tag 0 a b)) (tag 0 ((f 1) 2) ((f 2) 1) (f 1 2) (f 2 1)))`,
+		// Functions made from the same code with other things inside.
+		`(let make (fn (n) (fn (m) (add n m))) (let use (fn (f) (f 1)) (tag 0 (use (make 1)) (use (make 2)) (use (make 1)))))`,
+		`(let f (fn (g) (g 1)) (tag 0 (f (fn (n) (add n 1))) (f (fn (n) (add n 2)))))`,
+		`(let part (fn (a b) (tag 0 a b)) (let use (fn (f) (f 1)) (tag 0 (use (part 1)) (use (part 2)))))`,
+		`(letrec ((even (n) (match n (0 "even") (else (odd (sub n 1))))) (odd (n) (match n (0 "odd") (else (even (sub n 1)))))) (tag 0 (even 4) (odd 4) (even 3) (odd 3)))`,
+		`(letrec ((one (n) (add n 1)) (two (n) (add n 2))) (let use (fn (f) (f 1)) (tag 0 (use one) (use two) (use one))))`,
+		// A call that ends in another one.
+		`(let g (fn (n) (mul n n)) (let f (fn (h n) (h (add n 1))) (tag 0 (f g 1) (f g 2) (f g 1) (g 2) (g 3))))`,
+		// Within a smaller budget than the first time.
+		`(let f (fn (n) (mul (add n 1) (add n 2))) (tag 0 (f 3) (attempt 30 (fn (u) (f 3))) (attempt 9 (fn (u) (f 3)))))`,
+	} {
+		sameAtEveryBudget(t, parse(t, src))
+	}
+}
+
+// It must be of use, too. This would take a quarter of an hour if every call was run.
+func TestCallsAreRemembered(t *testing.T) {
+	t.Parallel()
+	const count = `(letrec ((count (n) (match n (0 0) (else (add 1 (count (sub n 1))))))) (let work (fn (n) (count n)) `
+	_, one, err := new(core.Evaluator).Eval(parse(t, count+`(work 9000)))`), plenty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := parse(t, `(let work (fn (n) (letrec ((count (n) (match n (0 0) (else (add 1 (count (sub n 1))))))) (count n)))
+		(letrec ((loop (n sum) (match n (0 sum) (else (loop (sub n 1) (add sum (work 9000))))))) (loop 1000000 0)))`)
+	v, cost, err := new(core.Evaluator).Eval(e, 1<<60)
+	if err != nil || core.Show(v) != "9000000000" || cost < one*1_000_000 {
+		t.Errorf("%v at %d, %v", v, cost, err)
+	}
+}
+
+// What is remembered must not fill the memory, even if a program sets out to.
+func TestRememberedTextIsBounded(t *testing.T) {
+	ev := &core.Evaluator{}
+	grow := parse(t, `(letrec ((double (n s) (match n (0 s) (else (double (sub n 1) (join s s)))))) (fn (n) (double 16 (join (tobytes n) "some words to begin with"))))`)
+	f, _, err := ev.Eval(grow, plenty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	heap := func() int64 {
+		var m runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&m)
+		return int64(m.HeapAlloc)
+	}
+	before := heap()
+	for n := range int64(500) { // 750 MB in all
+		for range 2 { // or it would find that remembering is of no use
+			if _, _, err := ev.Apply(f, []core.Value{core.Int(n + 1000)}, plenty); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if grew := heap() - before; grew > 16<<20 {
+		t.Errorf("it holds on to %d MB", grew>>20)
+	} else {
+		t.Logf("it holds on to %d MB", grew>>20)
+	}
+	runtime.KeepAlive(ev)
 }
 
 // Whatever fast.go cannot take on is left to the other evaluator, not to Go's stack.

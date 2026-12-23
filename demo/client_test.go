@@ -246,8 +246,22 @@ type element struct {
 	Text     string
 	Tag      string
 	Attrs    map[string]string
-	On       map[string]int64
+	On       []string
 	Children []*element
+	path     []int // which child of the screen this is, and of that and so on
+}
+
+// place notes where e and its parts are.
+func (e *element) place(path []int) {
+	e.path = path
+	for i, c := range e.Children {
+		c.place(append(slices.Clip(path), i))
+	}
+}
+
+// event is a message that something happened to e.
+func (e *element) event(app string, version int64, kind, value string) map[string]any {
+	return map[string]any{"app": app, "version": version, "path": e.path, "on": kind, "value": value}
 }
 
 func (e *element) UnmarshalJSON(b []byte) error {
@@ -349,6 +363,8 @@ func (b *browser) read() error {
 	}
 	if m.View == nil {
 		m.View = b.View
+	} else {
+		m.View.place([]int{})
 	}
 	b.screen = m
 	b.noticed = append(b.noticed, m.Notices...)
@@ -365,16 +381,15 @@ func (b *browser) until(what string, ok func() bool) {
 	}
 }
 
-func (b *browser) handler(kind, label string) int64 {
+func (b *browser) listener(kind, label string) *element {
 	b.s.t.Helper()
 	e := b.View.find(func(e *element) bool {
-		_, listens := e.On[kind]
-		return listens && (e.Attrs["placeholder"] == label || e.words() == label)
+		return slices.Contains(e.On, kind) && (e.Attrs["placeholder"] == label || e.words() == label)
 	})
 	if e == nil {
 		b.s.t.Fatalf("there is no %q to %s in: %.500s", label, kind, b.View.words())
 	}
-	return e.On[kind]
+	return e
 }
 
 // settle reads everything the node has sent so far, and says whether it called the
@@ -382,7 +397,7 @@ func (b *browser) handler(kind, label string) int64 {
 // all others, by sending an event for a version that never was.
 func (b *browser) settle(version int64) (stale bool) {
 	b.s.t.Helper()
-	b.write(map[string]any{"app": b.App, "version": -1, "handler": 0, "value": ""})
+	b.write((&element{path: []int{}}).event(b.App, -1, "click", ""))
 	b.Stale = nil
 	b.until("an answer", func() bool {
 		if b.Stale != nil && *b.Stale == version {
@@ -400,7 +415,7 @@ func (b *browser) act(kind, label, value string) {
 	b.s.t.Helper()
 	for {
 		version := b.Version
-		b.write(map[string]any{"app": b.App, "version": version, "handler": b.handler(kind, label), "value": value})
+		b.write(b.listener(kind, label).event(b.App, version, kind, value))
 		if !b.settle(version) {
 			return
 		}
@@ -415,16 +430,16 @@ func (b *browser) typ(label, value string) { b.s.t.Helper(); b.act("input", labe
 // acknowledged, which are fewer than asked only if the connection broke.
 func (b *browser) signAll(texts []string) (acknowledged int, err error) {
 	b.s.t.Helper()
-	field, sign := b.handler("input", "Say something"), b.handler("click", "Sign")
+	field, sign := b.listener("input", "Say something"), b.listener("click", "Sign")
 	b.settle(-1)
 	first := b.Version
 	const ahead = 60
 	sent := int64(0)
 	for sent < int64(2*len(texts)) || b.Version-first < sent {
 		if sent < int64(2*len(texts)) && sent-(b.Version-first) < ahead {
-			m := map[string]any{"app": b.App, "version": first + sent, "handler": field, "value": texts[sent/2]}
+			m := field.event(b.App, first+sent, "input", texts[sent/2])
 			if sent%2 == 1 {
-				m["handler"], m["value"] = sign, ""
+				m = sign.event(b.App, first+sent, "click", "")
 			}
 			if err := b.write(m); err != nil {
 				return int(b.Version-first) / 2, err

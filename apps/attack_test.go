@@ -49,7 +49,7 @@ func (n *node) removes(peer string) {
 
 func (n *node) renames(called string) {
 	n.t.Helper()
-	b := n.screen().find(func(e *element) bool { return e.input >= 0 && e.attrs["placeholder"] == "What you call it" })
+	b := n.screen().find(func(e *element) bool { return e.input != nil && e.attrs["placeholder"] == "What you call it" })
 	if b == nil {
 		n.t.Fatal("no field for a name")
 	}

@@ -304,7 +304,7 @@ Urbit's price on names is a deliberate brake on spam. Earthling has no answer to
 - **The guestbook demo:** 19 checks on real processes, including 10,000 entries, killing the node while it is saving, upgrades, and a replay to the same hash.
 - **Bad networks:** four nodes with real network stacks on one Linux machine, behind home-style routers, on lines that lose 1 packet in 10. They meet through a relay, switch to a direct path, and survive a cut line, a crash and a changed address.
 - **Hostile friends:** each app was attacked with forged, repeated, lost and oversized messages, and with double clicks. The serious faults this found are fixed and have tests; a few small ones remain.
-- **Two evaluators:** a fast one runs your apps, and a simple one settles what is right. Random programs run on both and have to give the same value, cost and halt. `earthling replay --plain` checks your own node's history the same way.
+- **Two evaluators:** a fast one runs your apps, and a simple one settles what is right. The fast one remembers what functions gave, so a screen with one new row does not work out all the others again. Random programs run on both and have to give the same value, cost and halt. `earthling replay --plain` checks your own node's history the same way.
 - **The optimizer:** each of its rules runs alone, and all of them together, on thousands of random programs. The result has to be the same as without them, including how a program halts. Only running out of budget may differ, since programs take fewer steps.
 
 `go test ./...` runs all of it.
@@ -314,7 +314,7 @@ Urbit's price on names is a deliberate brake on spam. Earthling has no answer to
 - **It has not run between two homes over the open internet.** The network test is the closest so far.
 - **Keys are stored unencrypted** in the node's folder. This is a choice for now.
 - **Web pages are plain http.** For guests outside your home, put the node behind something that adds https and forwards to it.
-- **Speed is modest:** about 500 guestbook entries a second on a desktop computer. A message between nodes can hold about 60 kB.
+- **Speed is modest:** about 1,000 guestbook entries a second on a desktop computer. A message between nodes can hold about 60 kB.
 - **Apps are text only,** with no images or files, and the shared apps are for two people at a time.
 - **An old backup is not safe to run beside the original.** Restore one only if the original is gone.
 

@@ -164,11 +164,25 @@ func (n *instance) restore(saved core.Value) {
 	}
 }
 
+// spot says which child of the screen something is, and of that and so on.
+type spot struct {
+	path []int
+	on   string
+}
+
+func (s *spot) value() core.Value {
+	var path []core.Value
+	for _, n := range s.path {
+		path = append(path, core.Int(int64(n)))
+	}
+	return core.Tag(0, core.Bytes(s.on), list(path...)) // the fields go in order of name
+}
+
 // element is part of a screen.
 type element struct {
 	tag, text    string
 	attrs        map[string]string
-	click, input int64
+	click, input *spot // where to press or type, if it listens
 	children     []*element
 }
 
@@ -178,14 +192,14 @@ func (n *instance) screen() *element {
 	if err != nil {
 		n.t.Fatalf("the screen of %s: %v after %d", n.name, err, cost)
 	}
-	return readElement(v.(*core.Tagged))
+	return readElement(v.(*core.Tagged), nil)
 }
 
-func readElement(v *core.Tagged) *element {
+func readElement(v *core.Tagged, path []int) *element {
 	if v.Tag == vText {
 		return &element{text: text(v.Fields[0])}
 	}
-	e := &element{attrs: map[string]string{}, click: -1, input: -1}
+	e := &element{attrs: map[string]string{}}
 	for _, f := range items(v.Fields[0]) {
 		value := fields(f)[1].(*core.Tagged)
 		switch text(fields(f)[0]) {
@@ -197,16 +211,15 @@ func readElement(v *core.Tagged) *element {
 			}
 		case "on":
 			for _, a := range items(value.Fields[0]) {
-				number := fields(fields(a)[1])[0].(core.Number).Int.Int64()
-				if text(fields(a)[0]) == "click" {
-					e.click = number
+				if at := (&spot{path, text(fields(a)[0])}); at.on == "click" {
+					e.click = at
 				} else {
-					e.input = number
+					e.input = at
 				}
 			}
 		case "children":
-			for _, c := range items(value.Fields[0]) {
-				e.children = append(e.children, readElement(c.(*core.Tagged)))
+			for i, c := range items(value.Fields[0]) {
+				e.children = append(e.children, readElement(c.(*core.Tagged), append(slices.Clip(path), i)))
 			}
 		}
 	}
@@ -233,9 +246,9 @@ func (e *element) find(match func(*element) bool) *element {
 	return nil
 }
 
-func (n *instance) press(number int64, words string) {
+func (n *instance) press(at *spot, words string) {
 	n.t.Helper()
-	n.step(n.apply(n.part(0), n.context(), core.Int(number), core.Bytes(words)))
+	n.step(n.apply(n.part(0), n.context(), at.value(), core.Bytes(words)))
 }
 
 // row is the part of the screen about one peer.
@@ -252,7 +265,7 @@ func (n *instance) row(peer string) *element {
 
 func (n *instance) clickIn(e *element, label string) {
 	n.t.Helper()
-	b := e.find(func(e *element) bool { return e.click >= 0 && e.words() == label })
+	b := e.find(func(e *element) bool { return e.click != nil && e.words() == label })
 	if b == nil {
 		n.t.Fatalf("%s shows no button %q: %s", n.name, label, e.words())
 	}
@@ -266,7 +279,7 @@ func (n *instance) click(label string) {
 
 func (n *instance) typeIn(e *element, place, words string) {
 	n.t.Helper()
-	b := e.find(func(e *element) bool { return e.input >= 0 && e.attrs["placeholder"] == place })
+	b := e.find(func(e *element) bool { return e.input != nil && e.attrs["placeholder"] == place })
 	if b == nil {
 		n.t.Fatalf("%s shows no field %q", n.name, place)
 	}
