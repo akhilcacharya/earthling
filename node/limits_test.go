@@ -218,7 +218,7 @@ func TestDeadBoxesAreForgotten(t *testing.T) {
 		t.Errorf("%d bytes were held at once", most)
 	}
 	stop(t, n)
-	if r, err := Replay(dir); err != nil || !r.SnapshotMatch {
+	if r, err := Replay(dir, false); err != nil || !r.SnapshotMatch {
 		t.Errorf("replay gave %+v, %v", r, err)
 	}
 	n = start(t, dir)
@@ -480,7 +480,7 @@ func TestReplayOfAShortLog(t *testing.T) {
 	if err := os.Truncate(path, info.Size()-10); err != nil {
 		t.Fatal(err)
 	}
-	if r, err := Replay(dir); err == nil || !strings.Contains(err.Error(), "before the snapshot") {
+	if r, err := Replay(dir, false); err == nil || !strings.Contains(err.Error(), "before the snapshot") {
 		t.Errorf("%+v, %v", r, err)
 	}
 }

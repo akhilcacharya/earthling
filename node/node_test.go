@@ -81,12 +81,14 @@ func stopped(t *testing.T) string {
 func TestReplayGivesTheSavedState(t *testing.T) {
 	t.Parallel()
 	dir := stopped(t)
-	r, err := Replay(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !r.SnapshotMatch || r.SnapshotAt != r.Events {
-		t.Errorf("the replay gave %+v", r)
+	for _, plain := range []bool{false, true} {
+		r, err := Replay(dir, plain)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !r.SnapshotMatch || r.SnapshotAt != r.Events {
+			t.Errorf("the replay gave %+v", r)
+		}
 	}
 }
 
@@ -208,7 +210,7 @@ func TestSweepKeepsWhatIsNeeded(t *testing.T) {
 		t.Errorf("after the sweep: %v", err)
 	}
 	stop(t, n)
-	if r, err := Replay(dir); err != nil || !r.SnapshotMatch {
+	if r, err := Replay(dir, false); err != nil || !r.SnapshotMatch {
 		t.Errorf("after the sweep, replay gave %+v: %v", r, err)
 	}
 }

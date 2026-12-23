@@ -18,7 +18,7 @@ func TestNodeFromAnOlderVersion(t *testing.T) {
 	if err := os.Remove(file); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Replay(dir); err == nil || !strings.Contains(err.Error(), "core version 1") {
+	if _, err := Replay(dir, false); err == nil || !strings.Contains(err.Error(), "core version 1") {
 		t.Errorf("replaying the old node: %v", err)
 	}
 	// Its state is not one that this version would come to.
@@ -33,7 +33,7 @@ func TestNodeFromAnOlderVersion(t *testing.T) {
 	}
 	check := func(when string, atLeast int64) {
 		t.Helper()
-		r, err := Replay(dir)
+		r, err := Replay(dir, false)
 		if err != nil {
 			t.Fatalf("%s: %v", when, err)
 		}
@@ -71,7 +71,7 @@ func TestNodeFromAnOlderVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	n.Close()
-	if r, err := Replay(dir); err != nil || r.From != 0 {
+	if r, err := Replay(dir, false); err != nil || r.From != 0 {
 		t.Errorf("without a snapshot: %+v, %v", r, err)
 	}
 }
@@ -93,7 +93,7 @@ func TestNodeFromANewerVersion(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, one := Open(dir, Options{})
-		_, two := Replay(dir)
+		_, two := Replay(dir, false)
 		_, three := Sweep(dir)
 		for _, err := range []error{one, two, three} {
 			if err == nil || !strings.Contains(err.Error(), "newer Earthling") {

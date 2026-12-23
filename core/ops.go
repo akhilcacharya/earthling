@@ -20,7 +20,18 @@ type operation struct {
 	run  func(*run, []Value) (Value, error)
 }
 
-const opAttempt OpCode = 26
+// The operations that an evaluator treats in a way of its own.
+const (
+	opAdd     OpCode = 0
+	opSub     OpCode = 1
+	opMul     OpCode = 2
+	opDiv     OpCode = 3
+	opRem     OpCode = 4
+	opCmp     OpCode = 5
+	opEqual   OpCode = 16
+	opGet     OpCode = 25
+	opAttempt OpCode = 26
+)
 
 var ops [27]operation
 
@@ -146,7 +157,10 @@ func init() {
 func just(v Value) Value { return Tag(0, v) }
 func nothing() Value     { return Tag(1) }
 
-var orders = [3]Value{Tag(0), Tag(1), Tag(2)}
+var (
+	orders = [3]Value{Tag(0), Tag(1), Tag(2)}
+	truths = [2]Value{Tag(0), Tag(1)}
+)
 
 func order(c int) Value { return orders[c+1] }
 

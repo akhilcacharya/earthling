@@ -90,7 +90,8 @@ recovery keys. Both nodes need the same version of the network app.
 
 ## Code
 
-- `core/`: values and evaluator, specified in [docs/core.md](docs/core.md)
+- `core/`: values and two evaluators, specified in [docs/core.md](docs/core.md): `eval.go`
+  is the simple one, `fast.go` is the one that normally runs
 - `compiler/`: type checker and compiler
 - `std/`: standard library and kernel
 - `node/`: runtime (log, storage, web server, networking)

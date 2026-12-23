@@ -302,6 +302,7 @@ Urbit's price on names is a deliberate brake on spam. Earthling has no answer to
 - **The guestbook demo:** 19 checks on real processes, including 10,000 entries, killing the node while it is saving, upgrades, and a replay to the same hash.
 - **Bad networks:** four nodes with real network stacks on one Linux machine, behind home-style routers, on lines that lose 1 packet in 10. They meet through a relay, switch to a direct path, and survive a cut line, a crash and a changed address.
 - **Hostile friends:** each app was attacked with forged, repeated, lost and oversized messages, and with double clicks. The serious faults this found are fixed and have tests; a few small ones remain.
+- **Two evaluators:** a fast one runs your apps, and a simple one settles what is right. Random programs run on both and have to give the same value, cost and halt. `earthling replay --plain` checks your own node's history the same way.
 
 `go test ./...` runs all of it.
 

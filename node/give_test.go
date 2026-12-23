@@ -888,7 +888,7 @@ func TestCrashDuringBuild(t *testing.T) {
 	n = giveOpen(t, crashed, "/there/is/no/compiler", buildLimit)
 	giveWait(t, n, "Install")
 	stop(t, n)
-	if r, err := Replay(crashed); err != nil || !r.SnapshotMatch || r.SnapshotAt != r.Events {
+	if r, err := Replay(crashed, false); err != nil || !r.SnapshotMatch || r.SnapshotAt != r.Events {
 		t.Errorf("the replay gave %+v, %v", r, err)
 	}
 }

@@ -100,7 +100,7 @@ func run(command string, args []string) error {
 	var opt node.Options
 	var kernel, name string
 	var grants list
-	var console, careful, restore bool
+	var console, careful, restore, plain bool
 	switch command {
 	case "build":
 		flags.BoolVar(&careful, "careful", false, "give up if it takes much time or memory, as when the source is a stranger's")
@@ -112,6 +112,8 @@ func run(command string, args []string) error {
 		flags.IntVar(&opt.BoxCache, "box-cache", 512<<20, "most bytes of boxes to keep in memory")
 		flags.BoolVar(&opt.TestClock, "test-clock", false, "keep time still until earthling advance")
 		flags.BoolVar(&console, "console", false, "pass lines typed here to the app with the Console grant")
+	case "replay":
+		flags.BoolVar(&plain, "plain", false, "use the simple evaluator, to check the fast one against it")
 	case "install":
 		flags.StringVar(&name, "name", "", "name for the app, if not that of its module")
 		flags.Var(&grants, "grant", `something the app may do, such as Timers or "WebFetch localhost"; repeat for more`)
@@ -205,7 +207,7 @@ func run(command string, args []string) error {
 		if err := need(1, 1); err != nil {
 			return err
 		}
-		r, err := node.Replay(rest[0])
+		r, err := node.Replay(rest[0], plain)
 		if err != nil {
 			return err
 		}

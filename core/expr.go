@@ -44,6 +44,8 @@ type (
 type Member struct {
 	Args int
 	Body Expr
+
+	compiled *compiled // set when it first runs, and never saved
 }
 
 // Case fits a number if Number is set, and otherwise a tag and field count.

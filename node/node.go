@@ -699,7 +699,7 @@ type ReplayResult struct {
 // Replay rebuilds the state from the log, and checks it against the snapshot on the
 // way. It starts from the first event, or from the state in which this core version took
 // over. It changes nothing.
-func Replay(dir string) (*ReplayResult, error) {
+func Replay(dir string, plain bool) (*ReplayResult, error) {
 	snap, err := readSnapshot(dir)
 	if err != nil {
 		return nil, err
@@ -732,6 +732,7 @@ func Replay(dir string) (*ReplayResult, error) {
 			out.SnapshotAt, out.SnapshotMatch = snap.Number, true
 		}
 	}
+	m.ev.Plain = plain
 	_, _, err = readLog(filepath.Join(dir, "log"), out.From+1, func(number int64, data []byte) error {
 		if _, _, err := m.step(number, data); err != nil {
 			return fmt.Errorf("event %d: %w", number, err)

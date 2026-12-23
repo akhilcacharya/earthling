@@ -38,7 +38,10 @@ type Evaluator struct {
 	New map[Hash][]byte
 	// CacheLimit bounds the saved size of the boxes kept in memory. 0 is no limit.
 	CacheLimit int
+	// Plain leaves fast.go out. It is slower and makes no other difference.
+	Plain bool
 
+	stack     []Value                // for fast.go
 	cache     map[Hash]*list.Element // of *cached
 	recent    list.List              // the most recently used first
 	cacheSize int
@@ -58,6 +61,11 @@ func (ev *Evaluator) Eval(e Expr, budget int64) (Value, int64, error) {
 	if err := Check(e, 0); err != nil {
 		return nil, 0, err
 	}
+	if !ev.Plain {
+		if v, cost, ok := ev.fastEval(e, budget); ok {
+			return v, cost, nil
+		}
+	}
 	r := &run{ev: ev, limit: max(budget, 0)}
 	return r.loop(e, nil)
 }
@@ -71,6 +79,11 @@ func (ev *Evaluator) Apply(f Value, args []Value, budget int64) (Value, int64, e
 	}
 	if err := Check(call, len(env)); err != nil {
 		return nil, 0, err
+	}
+	if !ev.Plain {
+		if v, cost, ok := ev.fastApply(f, args, budget); ok {
+			return v, cost, nil
+		}
 	}
 	r := &run{ev: ev, limit: max(budget, 0)}
 	return r.loop(call, env)
@@ -437,15 +450,21 @@ func (r *run) attempt(budget, f Value, base int) (Expr, []Value, Value, error) {
 	if _, isFunction := f.(*Function); !ok || !isFunction {
 		return nil, nil, nil, &Halt{WrongKind}
 	}
-	own := int64(math.MaxInt64)
-	if n.Int.Sign() < 0 {
-		own = r.used
-	} else if n.Int.IsInt64() && n.Int.Int64() < math.MaxInt64-r.used {
-		own = r.used + n.Int.Int64()
-	}
+	own := r.ownLimit(n)
 	r.frames = append(r.frames, frame{attempt: true, base: base, ownLimit: own, outerLimit: r.limit})
 	r.limit = min(r.limit, own)
 	return r.apply(f, []Value{unit})
+}
+
+// ownLimit is what used may come to in an attempt that gets n.
+func (r *run) ownLimit(n Number) int64 {
+	if n.Int.Sign() < 0 {
+		return r.used
+	}
+	if n.Int.IsInt64() && n.Int.Int64() < math.MaxInt64-r.used {
+		return r.used + n.Int.Int64()
+	}
+	return math.MaxInt64
 }
 
 func (r *run) put(v Value) (Value, error) {

@@ -270,7 +270,7 @@ func (d *decoder) members(n, depth int) []Member {
 	var ms []Member
 	for range n {
 		args := d.count()
-		ms = append(ms, Member{args, d.expr(depth)})
+		ms = append(ms, Member{Args: args, Body: d.expr(depth)})
 	}
 	return ms
 }
