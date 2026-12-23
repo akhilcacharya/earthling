@@ -15,7 +15,7 @@ type checker struct {
 	rigid        map[string]ty      // type variables of the annotations around here
 	level        int
 	inside       string     // the top-level definition being checked
-	records      map[any]ty // the record type at each node that needs field positions
+	records      map[any]ty // the type at each node that is compiled in more than one way
 	autos        []auto     // codecs to write once every type is known
 }
 
@@ -659,6 +659,7 @@ func (c *checker) operator(e *opExpr) ty {
 		allow(appendable, "`++` joins text, bytes or lists")
 		t := c.fresh(appendable)
 		both(t, t)
+		c.records[e] = t
 		return t
 	case "::":
 		t := c.fresh(0)

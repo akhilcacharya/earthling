@@ -35,17 +35,18 @@ toText time =
         dayOfEra =
             Core.rem z 146097
 
+        -- Nothing from here on is below 0, so Core.div does what // would.
         yearOfEra =
-            (dayOfEra - dayOfEra // 1460 + dayOfEra // 36524 - dayOfEra // 146096) // 365
+            Core.div (dayOfEra - Core.div dayOfEra 1460 + Core.div dayOfEra 36524 - Core.div dayOfEra 146096) 365
 
         dayOfYear =
-            dayOfEra - (365 * yearOfEra + yearOfEra // 4 - yearOfEra // 100)
+            dayOfEra - (365 * yearOfEra + Core.div yearOfEra 4 - Core.div yearOfEra 100)
 
         shifted =
-            (5 * dayOfYear + 2) // 153
+            Core.div (5 * dayOfYear + 2) 153
 
         day =
-            dayOfYear - (153 * shifted + 2) // 5 + 1
+            dayOfYear - Core.div (153 * shifted + 2) 5 + 1
 
         month =
             if shifted < 10 then
@@ -65,16 +66,7 @@ toText time =
                     0
                   )
     in
-    String.concat
-        [ String.fromInt year
-        , "-"
-        , two month
-        , "-"
-        , two day
-        , " "
-        , two (modBy 24 (Core.div seconds 3600))
-        , ":"
-        , two (modBy 60 (Core.div seconds 60))
-        , ":"
-        , two (modBy 60 seconds)
-        ]
+    (String.fromInt year ++ "-" ++ two month ++ "-" ++ two day)
+        ++ (" " ++ two (Core.rem (Core.div seconds 3600) 24))
+        ++ (":" ++ two (Core.rem (Core.div seconds 60) 60))
+        ++ (":" ++ two (Core.rem seconds 60))

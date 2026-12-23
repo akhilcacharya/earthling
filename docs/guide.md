@@ -212,7 +212,9 @@ function, 1 argument
             lit 1
 ```
 
-It is saved as 49 bytes, named by their hash. A node on any machine that runs the core gets the same answer from them, at the same cost.
+Before saving, the compiler makes the result smaller. It puts small functions in where they are called, works out what it can in advance, and leaves out what is not used. The guestbook takes about 40% fewer steps for it, so it is faster and uses less of its budget. An app you already have gets this when you `upgrade` it, and the kernel when you run `replace-kernel`.
+
+This function is saved as 49 bytes, named by their hash. A node on any machine that runs the core gets the same answer from them, at the same cost.
 
 ## How two nodes talk
 
@@ -303,6 +305,7 @@ Urbit's price on names is a deliberate brake on spam. Earthling has no answer to
 - **Bad networks:** four nodes with real network stacks on one Linux machine, behind home-style routers, on lines that lose 1 packet in 10. They meet through a relay, switch to a direct path, and survive a cut line, a crash and a changed address.
 - **Hostile friends:** each app was attacked with forged, repeated, lost and oversized messages, and with double clicks. The serious faults this found are fixed and have tests; a few small ones remain.
 - **Two evaluators:** a fast one runs your apps, and a simple one settles what is right. Random programs run on both and have to give the same value, cost and halt. `earthling replay --plain` checks your own node's history the same way.
+- **The optimizer:** each of its rules runs alone, and all of them together, on thousands of random programs. The result has to be the same as without them, including how a program halts. Only running out of budget may differ, since programs take fewer steps.
 
 `go test ./...` runs all of it.
 

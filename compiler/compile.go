@@ -142,6 +142,7 @@ type generator struct {
 	counter      int
 	budget       int64 // for each top-level value
 	ev           *core.Evaluator
+	opt          *optimizer
 }
 
 // fresh makes a name no source program can contain.
@@ -166,6 +167,7 @@ func newGenerator(c *checker, budget int64) *generator {
 		budget:       budget,
 		ev:           &core.Evaluator{New: map[core.Hash][]byte{}},
 	}
+	g.opt = &optimizer{fresh: g.fresh, defs: map[core.Hash]*definition{}, fired: map[string]int{}}
 	builtin := parse(helpers).values
 	g.define(builtin)
 	for _, d := range builtin {
@@ -179,7 +181,12 @@ func newGenerator(c *checker, budget int64) *generator {
 
 // run works out a definition and puts it in a box.
 func (g *generator) run(d *valueDecl, e named.Expr) {
-	converted, err := named.Convert(e)
+	better := g.opt.optimize(e)
+	converted, err := named.Convert(better)
+	if err != nil { // it may only nest too deeply by now
+		better = e
+		converted, err = named.Convert(e)
+	}
 	if err != nil {
 		fail(d.pos, "I could not compile `%s`: %v.", d.name, err)
 	}
@@ -188,6 +195,11 @@ func (g *generator) run(d *valueDecl, e named.Expr) {
 		fail(d.pos, "I could not work out the value of `%s`: %v.", d.name, err)
 	}
 	g.done[d.name] = box.(core.Box)
+	v, err := g.ev.Open(box.(core.Box).Hash)
+	if err != nil {
+		panic(err) // it was made just now
+	}
+	g.opt.define(box.(core.Box).Hash, better, v)
 }
 
 func (g *generator) define(decls []*valueDecl) {
@@ -700,7 +712,13 @@ func (g *generator) operator(e *opExpr) named.Expr {
 	case "^":
 		return named.Call{Func: g.helper("power"), Args: []named.Expr{a, b}}
 	case "++":
-		// Text and lists are told apart as the program runs.
+		if t, ok := prune(g.records[e]).(*tcon); ok {
+			if t.name == "List" {
+				return named.Call{Func: g.helper("append"), Args: []named.Expr{a, b}}
+			}
+			return op("join", a, b)
+		}
+		// This is for text and lists alike, so tell them apart as the program runs.
 		x, y := g.fresh(), g.fresh()
 		vx, vy := named.Var{Name: x}, named.Var{Name: y}
 		return named.Let{Name: x, Value: a, Body: named.Let{Name: y, Value: b, Body: named.Match{Subject: vx,

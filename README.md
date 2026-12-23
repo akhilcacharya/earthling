@@ -92,7 +92,7 @@ recovery keys. Both nodes need the same version of the network app.
 
 - `core/`: values and two evaluators, specified in [docs/core.md](docs/core.md): `eval.go`
   is the simple one, `fast.go` is the one that normally runs
-- `compiler/`: type checker and compiler
+- `compiler/`: type checker, compiler and optimizer
 - `std/`: standard library and kernel
 - `node/`: runtime (log, storage, web server, networking)
 - `web/`: browser client, built into `node/page` with `bun install && bun run build`
