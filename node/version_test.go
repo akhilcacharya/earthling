@@ -15,10 +15,15 @@ func TestNodeFromAnOlderVersion(t *testing.T) {
 	t.Parallel()
 	dir := stopped(t)
 	file := filepath.Join(dir, "version")
-	if err := os.Remove(file); err != nil {
+	good, err := os.ReadFile(file)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Replay(dir, false); err == nil || !strings.Contains(err.Error(), "core version 1") {
+	older := strings.Replace(string(good), fmt.Sprintf("core %d\n", core.Version), fmt.Sprintf("core %d\n", core.Version-1), 1)
+	if err := os.WriteFile(file, []byte(older), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Replay(dir, false); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("core version %d", core.Version-1)) {
 		t.Errorf("replaying the old node: %v", err)
 	}
 	// Its state is not one that this version would come to.
@@ -104,5 +109,9 @@ func TestNodeFromANewerVersion(t *testing.T) {
 	os.WriteFile(file, []byte("core"), 0o600)
 	if _, err := Open(dir, Options{}); err == nil || !strings.Contains(err.Error(), "damaged") {
 		t.Errorf("a damaged file: %v", err)
+	}
+	os.Remove(file)
+	if _, err := Open(dir, Options{}); err == nil {
+		t.Error("opened a node with no version file")
 	}
 }

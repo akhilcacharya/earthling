@@ -674,6 +674,7 @@ func TestSealedAtItsLargest(t *testing.T) {
 		}
 		return core.Tag(vRecord, list(out...))
 	}
+	secret := func(i int) core.Value { return record("answer", textValue(long(i)), "salt", salt) }
 	// fill gives Ben a number of rounds, and answers half written to all of them.
 	fill := func(count int, stage func(i int) core.Value) {
 		t.Helper()
@@ -699,9 +700,9 @@ func TestSealedAtItsLargest(t *testing.T) {
 
 	fill(100, func(i int) core.Value {
 		if i < 40 {
-			return variant("Answered", textValue(long(i)), salt)
+			return variant("Answered", secret(i))
 		}
-		return variant("Finished", textValue(long(i)), salt, textValue(long(i)), salt)
+		return variant("Finished", secret(i), secret(i))
 	})
 	most := screenCost()
 	toAna := sealedListen(ana)

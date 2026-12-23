@@ -198,7 +198,7 @@ type snapshot struct {
 	Number int64
 	Hash   core.Hash
 	Cost   int64
-	Time   int64 // of that event; 0 in a snapshot from before this was kept
+	Time   int64 // of that event
 }
 
 func readSnapshot(dir string) (*snapshot, error) {
@@ -212,13 +212,13 @@ func readSnapshot(dir string) (*snapshot, error) {
 	s := &snapshot{}
 	damaged := errors.New("the snapshot file is damaged")
 	fields := strings.Fields(string(data))
-	if len(fields) < 3 || len(fields) > 4 || len(fields[0]) != 2*len(s.Hash) {
+	if len(fields) != 4 || len(fields[0]) != 2*len(s.Hash) {
 		return nil, damaged
 	}
 	if _, err := hex.Decode(s.Hash[:], []byte(fields[0])); err != nil {
 		return nil, damaged
 	}
-	for i, to := range []*int64{&s.Number, &s.Cost, &s.Time}[:len(fields)-1] {
+	for i, to := range []*int64{&s.Number, &s.Cost, &s.Time} {
 		if *to, err = strconv.ParseInt(fields[i+1], 10, 64); err != nil {
 			return nil, damaged
 		}

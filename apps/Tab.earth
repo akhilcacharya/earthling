@@ -1336,35 +1336,3 @@ viewCheck name book sums =
                     , again "Compare again"
                     ]
                 ]
-
-
-
--- CODECS
-
-
-howCodec : Codec How
-howCodec =
-    Codec.map
-        (\saved ->
-            case saved of
-                "they owe" ->
-                    TheyOwe
-
-                "I owe" ->
-                    IOwe
-
-                _ ->
-                    Split
-        )
-        (\how ->
-            case how of
-                Split ->
-                    "split"
-
-                TheyOwe ->
-                    "they owe"
-
-                IOwe ->
-                    "I owe"
-        )
-        Codec.string

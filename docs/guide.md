@@ -212,7 +212,7 @@ function, 1 argument
             lit 1
 ```
 
-Before saving, the compiler makes the result smaller. It puts small functions in where they are called, works out what it can in advance, and leaves out what is not used. The guestbook takes about 40% fewer steps for it, so it is faster and uses less of its budget. An app you already have gets this when you `upgrade` it, and the kernel when you run `replace-kernel`.
+Before saving, the compiler makes the result smaller. It puts small functions in where they are called, works out what it can in advance, and leaves out what is not used. The guestbook takes about 40% fewer steps for it, so it is faster and uses less of its budget.
 
 This function is saved as 49 bytes, named by their hash. A node on any machine that runs the core gets the same answer from them, at the same cost.
 
@@ -314,7 +314,7 @@ Urbit's price on names is a deliberate brake on spam. Earthling has no answer to
 - **It has not run between two homes over the open internet.** The network test is the closest so far.
 - **Keys are stored unencrypted** in the node's folder. This is a choice for now.
 - **Web pages are plain http.** For guests outside your home, put the node behind something that adds https and forwards to it.
-- **Speed is modest:** about 100 guestbook entries a second. A message between nodes can hold about 60 kB.
+- **Speed is modest:** about 500 guestbook entries a second on a desktop computer. A message between nodes can hold about 60 kB.
 - **Apps are text only,** with no images or files, and the shared apps are for two people at a time.
 - **An old backup is not safe to run beside the original.** Restore one only if the original is gone.
 

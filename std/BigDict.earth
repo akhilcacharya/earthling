@@ -172,8 +172,8 @@ looked =
     100
 
 
-{-| Take over a saved table. A list of pairs will do too, as saved by older versions
-and as sent by other nodes; as that can come from anywhere, all of it is checked.
+{-| Take over a saved table. A list of pairs will do too, which is what a table becomes
+when it is sent to another node. As that can come from anywhere, all of it is checked.
 -}
 load : Box (Rules comparable v) -> Value -> Result String (BigDict comparable v)
 load boxed saved =

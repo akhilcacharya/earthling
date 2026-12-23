@@ -720,9 +720,9 @@ func TestCardAfterAnotherKernel(t *testing.T) {
 func TestLongestGivenApp(t *testing.T) {
 	t.Parallel()
 	d := newGiveDesk(t)
-	d.install("old", giveTab1, false)
+	d.install("bare", giveTab1, false)
 	d.install("long", giveTab1+strings.Repeat("--------\n", 5000), true)
-	d.open("pusher").shows("old Its source was not kept, as", "long Its source is too long to give.", "pusher It has control of this node")
+	d.open("pusher").shows("bare Its package does not hold its source.", "long Its source is too long to give.", "pusher It has control of this node")
 	source := giveTab1 + "-- " + strings.Repeat("é", 18_000) + "\n"
 	source += strings.Repeat("\n", 40_000-len(source))
 	before := d.m.cost
@@ -874,6 +874,13 @@ func TestCrashDuringBuild(t *testing.T) {
 	// What a crash would leave is what is on the disk now.
 	crashed := filepath.Join(t.TempDir(), "crashed")
 	if err := os.CopyFS(filepath.Join(crashed, "log"), os.DirFS(filepath.Join(dir, "log"))); err != nil {
+		t.Fatal(err)
+	}
+	version, err := os.ReadFile(filepath.Join(dir, "version"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(crashed, "version"), version, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	started := time.Now()

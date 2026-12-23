@@ -353,7 +353,7 @@ func TestClockThatWasAhead(t *testing.T) {
 	stop(t, node)
 }
 
-func TestOldSnapshotFile(t *testing.T) {
+func TestSnapshotFile(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	write := func(s string) {
@@ -362,15 +362,11 @@ func TestOldSnapshotFile(t *testing.T) {
 		}
 	}
 	hash := strings.Repeat("ab", 32)
-	write(hash + " 12 345\n")
-	if s, err := readSnapshot(dir); err != nil || s.Number != 12 || s.Cost != 345 || s.Time != 0 {
-		t.Errorf("%+v, %v", s, err)
-	}
 	write(hash + " 12 345 6789\n")
-	if s, err := readSnapshot(dir); err != nil || s.Time != 6789 {
+	if s, err := readSnapshot(dir); err != nil || s.Number != 12 || s.Cost != 345 || s.Time != 6789 {
 		t.Errorf("%+v, %v", s, err)
 	}
-	for _, bad := range []string{"", "ab 1 2", hash + " 1", hash + " 1 x", hash + " 1 2 3 4", hash + "ab 1 2"} {
+	for _, bad := range []string{"", "ab 1 2 3", hash + " 1 2", hash + " 1 2 x", hash + " 1 2 3 4", hash + "ab 1 2 3"} {
 		write(bad)
 		if _, err := readSnapshot(dir); err == nil {
 			t.Errorf("%q was accepted", bad)

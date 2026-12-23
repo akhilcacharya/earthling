@@ -782,9 +782,7 @@ newPeer history sealKey address step =
     )
 
 
-{-| What every peer starts with. One that an older version saved gets its new fields
-from here.
--}
+{-| What every peer starts with. -}
 blank : Peer
 blank =
     { id = Bytes.empty
@@ -2495,33 +2493,3 @@ viewPeer model peer =
                 Html.button [ Html.onClick (RemoveClicked peer.id) ] [ Html.text "Remove" ]
             ]
         ]
-
-
-
--- CODECS
-
-
-peerCodec : Codec Peer
-peerCodec =
-    Codec.autoFrom blank
-
-
-wayCodec : Codec Way
-wayCodec =
-    Codec.map
-        (\( isDirect, bytes ) ->
-            if isDirect then
-                Direct (Maybe.withDefault "" (Bytes.toString bytes))
-
-            else
-                Through bytes
-        )
-        (\way ->
-            case way of
-                Direct address ->
-                    ( True, Bytes.fromString address )
-
-                Through id ->
-                    ( False, id )
-        )
-        (Codec.pair Codec.bool Codec.bytes)

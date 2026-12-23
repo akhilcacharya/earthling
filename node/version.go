@@ -21,12 +21,8 @@ type versions struct {
 	base           snapshot // number 0 if that was the start
 }
 
-// readVersions gives version 1 for a node from before they were written down.
 func readVersions(dir string) (*versions, error) {
 	data, err := os.ReadFile(filepath.Join(dir, "version"))
-	if errors.Is(err, os.ErrNotExist) {
-		return &versions{core: 1, contract: 1}, nil
-	}
 	if err != nil {
 		return nil, err
 	}
@@ -58,8 +54,7 @@ func (v *versions) takeOver(dir string, from *snapshot) error {
 	} else if v.core != core.Version {
 		now.base = *from
 	}
-	_, err := os.Stat(filepath.Join(dir, "version"))
-	if now == *v && err == nil {
+	if now == *v {
 		return nil
 	}
 	*v = now
